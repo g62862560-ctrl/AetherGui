@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'aether.dart';
+import 'palette.dart';
 
 typedef AutoOrderResult = ({List<int> order, List<int> checked});
 
@@ -12,23 +13,30 @@ String _ago(int epochSeconds) {
 }
 
 // Verdict first (the answer), then the numbers behind it; used in this list and on Home once connected.
-Widget protocolStatLine(ProtocolStat st, {double fontSize = 12}) {
+Widget protocolStatLine(
+  BuildContext context,
+  ProtocolStat st, {
+  double fontSize = 12,
+}) {
+  final green = Palette.foreground(context, Palette.connected);
+  final red = Palette.foreground(context, Palette.disconnected);
+  final amber = Palette.foreground(context, Palette.connecting);
+  final dark = Theme.of(context).brightness == Brightness.dark;
+  final muted = dark
+      ? const Color(0xFFA9A4B8)
+      : Palette.foreground(context, Palette.secondaryText);
   final (verdict, color) = switch (st.verdict) {
-    'good' => ('Works for you', const Color(0xFF4ADE80)),
-    'bad' => ('Often fails', const Color(0xFFF87171)),
-    'maybe' => ('Too few tries', const Color(0xFFFBBF24)),
-    _ => ('Not tried yet', Colors.grey),
+    'good' => ('Works for you', green),
+    'bad' => ('Often fails', red),
+    'maybe' => ('Too few tries', amber),
+    _ => ('Not tried yet', dark ? Colors.grey : muted),
   };
-  const green = Color(0xFF4ADE80),
-      red = Color(0xFFF87171),
-      amber = Color(0xFFFBBF24),
-      muted = Color(0xFFA9A4B8);
   // Each number carries its own meaning color: ok green, failures red, success rate and speed by thresholds.
   TextSpan part(String text, Color c) => TextSpan(
     text: text,
     style: TextStyle(color: c, fontWeight: FontWeight.w600),
   );
-  const dot = TextSpan(
+  final dot = TextSpan(
     text: ' · ',
     style: TextStyle(color: muted),
   );
@@ -69,7 +77,7 @@ Widget protocolStatLine(ProtocolStat st, {double fontSize = 12}) {
           if (st.lastOk > 0)
             TextSpan(
               text: ' · last ok ${_ago(st.lastOk)}',
-              style: const TextStyle(color: muted),
+              style: TextStyle(color: muted),
             ),
         ],
       ],
@@ -193,7 +201,10 @@ class _AutoOrderPageState extends State<AutoOrderPage> {
                   key: ValueKey(i),
                   controlAffinity: ListTileControlAffinity.leading,
                   title: Text(Aether.presets[i].label),
-                  subtitle: protocolStatLine(widget.stats[i] ?? ProtocolStat()),
+                  subtitle: protocolStatLine(
+                    context,
+                    widget.stats[i] ?? ProtocolStat(),
+                  ),
                   value: _on.contains(i),
                   onChanged: (v) => setState(() {
                     v == true ? _on.add(i) : _on.remove(i);

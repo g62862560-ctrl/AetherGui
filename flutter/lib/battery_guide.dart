@@ -194,13 +194,15 @@ class _BatteryGuidePageState extends State<BatteryGuidePage>
               children: [
                 Text('Steps for $name'),
                 if (_ignored)
-                  const ListTile(
+                  ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: Icon(
                       Icons.check_circle_rounded,
-                      color: Colors.green,
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? Colors.green
+                          : const Color(0xFF176335),
                     ),
-                    title: Text(
+                    title: const Text(
                       'Battery optimization is already off for Aether',
                     ),
                   ),

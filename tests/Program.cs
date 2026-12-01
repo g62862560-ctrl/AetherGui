@@ -34,6 +34,40 @@ static class Checks
     [STAThread]
     static void Main()
     {
+        TunRouteChecks.Run();
+
+        var attempts = new List<int>();
+        var connection = new ConnectionService();
+        connection.RunAsync(0, async (preset, ct) =>
+        {
+            attempts.Add(Array.IndexOf(Aether.Presets, preset));
+            if (attempts.Count == 1) connection.Next();
+            else connection.Disconnect();
+            await Task.Delay(Timeout.Infinite, ct);
+        }, _ => Task.FromResult(true), () => [], _ => { })
+            .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Check(attempts.SequenceEqual(new[] { 0, Aether.NextPresetIndex(0) }) && !connection.IsRunning,
+            "Connection loop advances on Next and terminates on Disconnect");
+
+        attempts.Clear();
+        var savedOrder = new[] { 2, 0, 1 };
+        connection.RunAsync(-1, (preset, ct) =>
+        {
+            attempts.Add(Array.IndexOf(Aether.Presets, preset));
+            if (attempts.Count == 4) connection.Disconnect();
+            else connection.Next();
+            return Task.Delay(Timeout.Infinite, ct);
+        }, _ => Task.FromResult(true), () => savedOrder.Select(i => Aether.Presets[i]), _ => { })
+            .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Check(attempts.SequenceEqual(new[] { 2, 0, 1, 2 }) && !connection.IsRunning,
+            "Auto follows saved order and tries the entire list before restarting");
+
+        CancellationToken sessionToken = default;
+        connection.RunAsync(0, (_, _) => throw new InvalidOperationException("Preparation failed"),
+            ct => { sessionToken = ct; return Task.FromResult(false); }, () => [], _ => { })
+            .GetAwaiter().GetResult();
+        Check(sessionToken.IsCancellationRequested && !connection.IsRunning,
+            "Failed preparation skips the core and ends the session");
         SecurityChecks.Run();
         Check(TunMode.PowerShell("Write-Output \"Ethernet adapter\"").Trim() == "Ethernet adapter",
             "TUN PowerShell preserves embedded double quotes");
@@ -205,9 +239,15 @@ static class Checks
                 return System.Text.Encoding.ASCII.GetString(buf, 0, c.GetStream().Read(buf));
             }
             var socks = Fake(Aether.SocksPort, "socks", stop.Token); var http = Fake(Aether.CoreHttpPort, "http", stop.Token);
-            _ = MixedProxy.Start(18190, stop.Token);
+            var proxy = MixedProxy.Start(18190, stop.Token);
             Check(Ask(18190, 5) == "socks" && Ask(18190, (byte)'C') == "http", "Mixed port routes SOCKS5 and HTTP");
             stop.Cancel(); socks.Stop(); http.Stop();
+            proxy.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            using var restart = new CancellationTokenSource();
+            var restarted = MixedProxy.Start(18190, restart.Token);
+            restart.Cancel();
+            restarted.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            Check(restarted.IsCompletedSuccessfully, "Mixed proxy can rebind after disconnect");
         }
         {
             var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, Aether.SocksPort);
@@ -403,6 +443,7 @@ static class Checks
             settings.Size = size; settings.PerformLayout();
             Check(settings.Controls[0].Width > 0 && settings.Controls[0].Height > 0, "Settings layout " + size);
         }
+        AppearanceChecks.Run(Check);
         Console.WriteLine("All core checks passed. No tunnel or system proxy was started.");
     }
 }

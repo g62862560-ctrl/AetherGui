@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Linq;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
@@ -9,16 +10,16 @@ public partial class Form1 : Form
     private const int StartupDelayMs = 1000; // pause before the automatic connect on startup
     private const string SettingsKey = @"Software\AetherGui";
 
+    private readonly ConnectionService _connection = new();
     private Process? _process;
-    private CancellationTokenSource? _cts;
-    private CancellationTokenSource? _attemptCts;
-    private bool _nextRequested;
+    private Task? _mixedProxy;
+    private bool _connected;
     private bool _tunPrompting;
     private CoreOptions _coreOptions = new();
     private int[] _protocolIndexes = [-1, .. Aether.MenuPresetIndexes];
     private static readonly string[] ScanModes = ["turbo", "balanced"]; // saved as an index into this
-    private Dictionary<int, int> _connectMs = []; // preset index -> ms its last connect took, -1 = failed; orders Auto
-    private Dictionary<int, ProtocolStat> _stats = []; // per-protocol history, shown in Core settings > Auto order
+    private Dictionary<int, int> _connectMs = []; // last connection time by preset; -1 means failed
+    private Dictionary<int, ProtocolStat> _stats = []; // history shown in Core settings > Auto order
 
     public Form1()
     {
@@ -79,11 +80,12 @@ public partial class Form1 : Form
             SaveSetting("ShowActivity", chkShowLog.Checked);
             ShowLog(chkShowLog.Checked);
         };
+        InitializeAppearance();
         chkSysProxy.CheckedChanged += (_, _) =>
         {
             SaveSetting("SetSystemProxy", chkSysProxy.Checked);
             if (!chkSysProxy.Checked) SystemProxy.Disable();
-            else if (_process is { HasExited: false } && lblStatus.Text.Contains("Connected:")) SystemProxy.Enable();
+            else if (_connected && _process is { HasExited: false }) SystemProxy.Enable();
         };
         chkTun.CheckedChanged += async (_, _) =>
         {
@@ -91,9 +93,9 @@ public partial class Form1 : Form
             TunMode.Enabled = chkTun.Checked;
             if (!chkTun.Checked) { TunMode.Disable(); return; }
             if (!TunMode.IsAdmin) { _tunPrompting = true; try { PromptTunElevation(); } finally { _tunPrompting = false; } return; }
-            if (_cts is not null && lblStatus.Text.Contains("Connected:"))
+            if (_connected && _process is { HasExited: false } && _connection.AttemptToken is { } ct)
             {
-                try { await StartTunAsync(_cts.Token); }
+                try { await StartTunAsync(ct); }
                 catch (OperationCanceledException) { }
             }
         };
@@ -103,7 +105,7 @@ public partial class Form1 : Form
             if (chkPsiphon.Checked) return;
             Psiphon.Kill();
             SystemProxy.Disable(); // the proxy Psiphon set is dead now
-            if (chkSysProxy.Checked && _process is { HasExited: false } && lblStatus.Text.Contains("Connected:")) SystemProxy.Enable();
+            if (chkSysProxy.Checked && _connected && _process is { HasExited: false }) SystemProxy.Enable();
         };
         Shown += async (_, _) =>
         {
@@ -118,16 +120,16 @@ public partial class Form1 : Form
             {
                 Log("Administrator rights granted; reconnecting to start the TUN.");
                 await Task.Delay(StartupDelayMs);
-                if (_cts == null && btnConnect.Enabled) btnConnect_Click(null, EventArgs.Empty);
+                if (!_connection.IsRunning && btnConnect.Enabled) btnConnect_Click(null, EventArgs.Empty);
                 return;
             }
             if (!chkStartup.Checked) return;
             Log($"Auto-connecting in {StartupDelayMs / 1000}s...");
             await Task.Delay(StartupDelayMs);
-            if (chkStartup.Checked && _cts == null && btnConnect.Enabled) btnConnect_Click(null, EventArgs.Empty); // not while a core update installs
+            if (chkStartup.Checked && !_connection.IsRunning && btnConnect.Enabled) btnConnect_Click(null, EventArgs.Empty); // not while a core update installs
         };
         _buttonTimer.Tick += (_, _) => btnConnect.BackColor = LightColorAt(_buttonClock.Elapsed.TotalSeconds / 4);
-        FormClosing += (_, _) => { _buttonTimer.Dispose(); _cts?.Cancel(); TunMode.Disable(); KillProcess(); Psiphon.Kill(); SystemProxy.Disable(); };
+        FormClosing += (_, _) => { _buttonTimer.Dispose(); _connection.Disconnect(); TunMode.Disable(); KillProcess(); Psiphon.Kill(); SystemProxy.Disable(); };
     }
 
     private static readonly Bitmap PsiphonIcon = new(typeof(Form1).Assembly.GetManifestResourceStream("psiphon.png")!);
@@ -166,29 +168,56 @@ public partial class Form1 : Form
 
     private async void btnConnect_Click(object? sender, EventArgs e)
     {
-        if (_cts != null) { _cts.Cancel(); return; }
-        _cts = new CancellationTokenSource();
-        StartWatchdog();
+        if (_connection.IsRunning) { _connection.Disconnect(); return; }
         btnConnect.Text = "■\nDisconnect";
         btnConnect.AccessibleName = "Disconnect";
         btnCoreSettings.Enabled = btnReset.Enabled = cboProtocol.Enabled = cboScan.Enabled = numTrySeconds.Enabled = chkRealDelayTest.Enabled = btnUpdates.Enabled = false;
         btnNextProtocol.Enabled = true;
         btnCoreInput.Enabled = true;
-        await RunAsync(_cts.Token);
-        _cts.Dispose();
-        _cts = null;
-        if (IsDisposed) return;
-        btnCoreSettings.Enabled = btnReset.Enabled = cboProtocol.Enabled = cboScan.Enabled = numTrySeconds.Enabled = chkRealDelayTest.Enabled = btnUpdates.Enabled = true;
-        btnNextProtocol.Enabled = false;
-        btnCoreInput.Enabled = false;
-        btnConnect.Text = "▶\nConnect";
-        btnConnect.AccessibleName = "Connect securely";
+        var chosen = _protocolIndexes[cboProtocol.SelectedIndex];
+        var scan = ScanModes[cboScan.SelectedIndex];
+        var startupSeconds = _coreOptions.IsConfigured ? _coreOptions.StartupSeconds : (int)numTrySeconds.Value;
+        try
+        {
+            StartWatchdog();
+            await _connection.RunAsync(chosen, (p, ct) => ConnectAndMonitorAsync(p, scan, startupSeconds, ct),
+                PrepareConnectionAsync, () => Aether.AutoOrder(_connectMs, Aether.SavedOrder),
+                next =>
+                {
+                    KillProcess();
+                    Log($"Next protocol: {(next < 0 ? "Auto order" : Aether.Presets[next].Name)}.");
+                });
+        }
+        catch (Exception ex) { Log($"Connection loop stopped ({ex.GetType().Name}): {ex.Message}"); }
+        finally
+        {
+            KillProcess();
+            if (_mixedProxy is { } proxy)
+            {
+                if (!IsDisposed && !Disposing) btnConnect.Enabled = false;
+                try { await proxy; }
+                catch (Exception ex) { Log($"Local proxy stopped ({ex.GetType().Name})."); }
+                _mixedProxy = null;
+            }
+            if (!IsDisposed && !Disposing)
+            {
+                SetStatus("Disconnected", Palette.Disconnected);
+                statCards.Visible = exitPanel.Visible = false;
+                _exitInfo = null;
+                UpdateProxyInfo();
+                btnCoreSettings.Enabled = btnReset.Enabled = cboProtocol.Enabled = cboScan.Enabled = numTrySeconds.Enabled = chkRealDelayTest.Enabled = btnUpdates.Enabled = true;
+                btnNextProtocol.Enabled = btnCoreInput.Enabled = false;
+                btnConnect.Enabled = true;
+                btnConnect.Text = "▶\nConnect";
+                btnConnect.AccessibleName = "Connect securely";
+            }
+        }
     }
 
     // Forget the learned speeds and the saved order, go back to Auto, then connect.
     private void btnReset_Click(object? sender, EventArgs e)
     {
-        if (_cts != null) return;
+        if (_connection.IsRunning) return;
         _connectMs.Clear();
         Aether.SavedOrder = [];
         var auto = Aether.AutoOrder(_connectMs).Select(p => Array.IndexOf(Aether.Presets, p)).ToArray();
@@ -198,66 +227,18 @@ public partial class Form1 : Form
         btnConnect_Click(null, EventArgs.Empty);
     }
 
-    private void btnNextProtocol_Click(object? sender, EventArgs e)
-    {
-        if (_cts is null) return;
-        _nextRequested = true;
-        _attemptCts?.Cancel();
-    }
+    private void btnNextProtocol_Click(object? sender, EventArgs e) => _connection.Next();
 
-    // Auto: try the default presets, fastest past connect first; one that times out or drops is not retried until all others were tried.
-    // A chosen preset (including the slow manual-only ones) is retried unless Next protocol is pressed.
-    private async Task RunAsync(CancellationToken ct)
+    private async Task<bool> PrepareConnectionAsync(CancellationToken ct)
     {
-        var untried = new List<Preset>();
-        var chosen = _protocolIndexes[cboProtocol.SelectedIndex]; // -1 = Auto; read once, a new pick applies on the next Connect
-        var scan = ScanModes[cboScan.SelectedIndex];
-        var trySeconds = (int)numTrySeconds.Value;
-        try
+        SetStatus("Downloading aether...", Palette.Connecting);
+        if (!await Aether.EnsureInstalledAsync(Log, ct)) return false;
+        ct.ThrowIfCancellationRequested();
+        try { _mixedProxy = MixedProxy.Start(Aether.ProxyPort, ct); return true; }
+        catch (System.Net.Sockets.SocketException)
         {
-            SetStatus("Downloading aether...", Palette.Connecting);
-            if (!await Aether.EnsureInstalledAsync(Log, ct)) return;
-            try { _ = MixedProxy.Start(Aether.ProxyPort, ct); }
-            catch (System.Net.Sockets.SocketException) { Log($"Port {Aether.ProxyPort} is in use. Pick another in Core settings."); return; }
-            while (true)
-            {
-                if (untried.Count == 0) untried.AddRange(chosen < 0 ? Aether.AutoOrder(_connectMs, Aether.SavedOrder) : [Aether.Presets[chosen]]);
-                var p = untried[0];
-                untried.RemoveAt(0);
-                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                _attemptCts = attempt;
-                try
-                {
-                    if (_nextRequested) attempt.Cancel();
-                    var startupSeconds = _coreOptions.IsConfigured ? _coreOptions.StartupSeconds : trySeconds; // the user's limit, for a picked protocol too
-                    await ConnectAndMonitorAsync(p, scan, startupSeconds, attempt.Token);
-                    await Task.Delay(1000, attempt.Token);
-                }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-                {
-                    KillProcess();
-                    if (chosen >= 0) chosen = Aether.NextPresetIndex(Array.IndexOf(Aether.Presets, p));
-                    Log($"Next protocol: {(chosen < 0 ? "Auto order" : Aether.Presets[chosen].Name)}.");
-                }
-                finally
-                {
-                    _attemptCts = null;
-                    _nextRequested = false;
-                }
-            }
-        }
-        catch (OperationCanceledException) { Log("Connection loop canceled."); }
-        catch (Exception ex) { Log($"Connection loop stopped ({ex.GetType().Name}): {ex.Message}"); }
-        finally
-        {
-            _attemptCts = null;
-            _nextRequested = false;
-            KillProcess();
-            SetStatus("Disconnected", Palette.Disconnected);
-            statCards.Visible = false;
-            exitPanel.Visible = false;
-            _exitInfo = null;
-            UpdateProxyInfo();
+            Log($"Port {Aether.ProxyPort} is in use. Pick another in Core settings.");
+            return false;
         }
     }
 
@@ -301,9 +282,11 @@ public partial class Form1 : Form
             return;
         }
 
+        ct.ThrowIfCancellationRequested();
         if (chkSysProxy.Checked) SystemProxy.Enable();
         if (chkTun.Checked) await StartTunAsync(ct);
         ct.ThrowIfCancellationRequested();
+        _connected = true;
         SetStatus($"Connected: {p.Name}", Palette.Connected);
         var (verdict, verdictColor) = CoreSettingsForm.Verdict(_stats[index]);
         var st = _stats[index];
@@ -390,6 +373,7 @@ public partial class Form1 : Form
 
     private void KillProcess()
     {
+        _connected = false;
         TunMode.Disable(); // drop the TUN default route before the proxy it points at dies
         SystemProxy.Disable(); // never leave the system pointing at a dead proxy
         if (_process is null || !Aether.StopProcess(_process, message => Log(message))) return;
@@ -411,7 +395,7 @@ public partial class Form1 : Form
 
     private void ShowCoreSettings()
     {
-        if (_cts != null) return;
+        if (_connection.IsRunning) return;
         using var dialog = new CoreSettingsForm(_coreOptions, _connectMs, _protocolIndexes.Skip(1).ToArray(), _stats);
         dialog.OrderChanged += (menu, auto) => { Aether.SavedOrder = auto; RefreshProtocolMenu(menu); };
         if (dialog.ShowDialog(this) == DialogResult.OK)
@@ -472,11 +456,11 @@ public partial class Form1 : Form
         if (u.CoreNewer)
         {
             Log($"Core {u.LatestCore} is available (you have {u.Core?.ToString() ?? "none"}).", Color.Blue);
-            if (_cts != null) { if (interactive) MessageBox.Show(this, $"Core {u.LatestCore} is available. Disconnect first, then check for updates again.", "Update available"); }
+            if (_connection.IsRunning) { if (interactive) MessageBox.Show(this, $"Core {u.LatestCore} is available. Disconnect first, then check for updates again.", "Update available"); }
             else if (MessageBox.Show(this, $"Update the core to {u.LatestCore}?", "Update available",
                          MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
             {
-                if (_cts != null) { Log("Disconnect first to update the core."); return; } // auto-connect may have started while asking
+                if (_connection.IsRunning) { Log("Disconnect first to update the core."); return; } // auto-connect may have started while asking
                 btnConnect.Enabled = btnUpdates.Enabled = false;
                 if (await Aether.InstallCoreAsync($"Updating the core to {u.LatestCore}...", Log, CancellationToken.None))
                     Log($"Core is now {await Aether.InstalledCoreVersionAsync(CancellationToken.None)}.");
@@ -538,13 +522,19 @@ public partial class Form1 : Form
         Log($"3. Auto rotates the default protocols ({(int)numTrySeconds.Value}s each), or your own order from Core settings > Auto order. Psiphon may need a longer try time.", tip);
     }
 
-    private static void SetStat(Label value, string text, Color color) { value.Text = text; value.ForeColor = color; }
+    private void SetStat(Label value, string text, Color color)
+    {
+        value.Text = text;
+        value.Tag = color;
+        value.ForeColor = AppearanceColor(color);
+    }
 
     private void SetStatus(string text, Color color)
     {
         lblStatus.Text = "\u25CF " + text;
         lblStatus.AccessibleName = "Connection status: " + text;
-        lblStatus.ForeColor = color;
+        lblStatus.Tag = color;
+        ApplyStatusAppearance();
         prgConnecting.Style = SystemInformation.UIEffectsEnabled ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous;
         prgConnecting.Value = 0;
         prgConnecting.AccessibleName = "Connection progress";
@@ -574,12 +564,9 @@ public partial class Form1 : Form
         if (!on)
         {
             _buttonTimer.Stop(); _buttonClock.Reset();
-            btnConnect.UseVisualStyleBackColor = true; // back to the normal Windows button
-            return;
         }
-        _buttonClock.Restart();
-        btnConnect.BackColor = LightColors[0];
-        if (SystemInformation.UIEffectsEnabled) _buttonTimer.Start();
+        else _buttonClock.Restart();
+        ApplyConnectAppearance();
     }
 
     private void Log(string msg) => Log(msg, null);
@@ -592,7 +579,7 @@ public partial class Form1 : Form
             try { BeginInvoke(() => Log(msg, color)); } catch (InvalidOperationException) { }
             return;
         }
-        if (Aether.TorBootstrapProgress(msg) is int percent && lblStatus.ForeColor == Palette.Connecting)
+        if (Aether.TorBootstrapProgress(msg) is int percent && lblStatus.Tag is Color statusColor && statusColor == Palette.Connecting)
         {
             prgConnecting.Style = ProgressBarStyle.Continuous;
             prgConnecting.Value = percent;
@@ -604,7 +591,7 @@ public partial class Form1 : Form
         if (Aether.ParseExit(msg) is { } exit) ShowExit(exit);
         color ??= LogColor(msg);
         txtMiniLog.SelectionStart = txtMiniLog.TextLength;
-        txtMiniLog.SelectionColor = color.Value;
+        txtMiniLog.SelectionColor = AppearanceColor(color.Value);
         txtMiniLog.AppendText($"{DateTime.Now:HH:mm} {msg}{Environment.NewLine}");
         txtMiniLog.SelectionColor = txtMiniLog.ForeColor;
         txtMiniLog.ScrollToCaret();

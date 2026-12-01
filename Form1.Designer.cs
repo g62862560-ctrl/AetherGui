@@ -1,16 +1,43 @@
+using Microsoft.Win32;
+
 namespace AetherGui;
 
 // Normal Windows look: system colors, themed controls, Segoe UI, white log, status bar.
 static class Palette
 {
-    public static readonly Color Background = SystemColors.Control; // the normal Windows window color
-    public static readonly Color LogBackground = Color.White;
-    public static readonly Color MutedText = ColorTranslator.FromHtml("#404040");
-    public static readonly Color Accent = ColorTranslator.FromHtml("#000080");
-    public static readonly Color AccentPressed = ColorTranslator.FromHtml("#800080");
-    public static readonly Color Connected = ColorTranslator.FromHtml("#008000");
-    public static readonly Color Connecting = ColorTranslator.FromHtml("#806000");
-    public static readonly Color Disconnected = ColorTranslator.FromHtml("#800000");
+    private const string ThemeKey = @"Software\AetherGui";
+
+    internal static readonly Color DarkBackground = ColorTranslator.FromHtml("#202124");
+    internal static readonly Color DarkLogBackground = ColorTranslator.FromHtml("#292B30");
+    internal static readonly Color DarkText = ColorTranslator.FromHtml("#F4F4F5");
+    internal static readonly Color DarkMutedText = ColorTranslator.FromHtml("#B8BAC2");
+    internal static readonly Color DarkAccent = ColorTranslator.FromHtml("#D8B4FE");
+    internal static readonly Color DarkConnected = ColorTranslator.FromHtml("#86EFAC");
+    internal static readonly Color DarkConnecting = ColorTranslator.FromHtml("#FCD34D");
+    internal static readonly Color DarkDisconnected = ColorTranslator.FromHtml("#FCA5A5");
+
+    // The light palette also supplies semantic colors before the home window applies its appearance.
+    public static Color Background => SystemColors.Control;
+    public static Color LogBackground => SystemColors.Window;
+    public static Color MutedText { get; } = ColorTranslator.FromHtml("#404040");
+    public static Color Accent { get; } = ColorTranslator.FromHtml("#000080");
+    public static Color Connected { get; } = ColorTranslator.FromHtml("#008000");
+    public static Color Connecting { get; } = ColorTranslator.FromHtml("#806000");
+    public static Color Disconnected { get; } = ColorTranslator.FromHtml("#800000");
+
+    public static bool UseDarkTheme
+    {
+        get
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(ThemeKey);
+            return k?.GetValue("Theme") is 1; // 0 = light, 1 = dark; missing means light
+        }
+        set
+        {
+            using var k = Registry.CurrentUser.CreateSubKey(ThemeKey);
+            k.SetValue("Theme", value ? 1 : 0);
+        }
+    }
 }
 
 partial class Form1
@@ -40,9 +67,13 @@ partial class Form1
     private CheckBox chkSysProxy = null!;
     private CheckBox chkTun = null!;
     private CheckBox chkShowLog = null!;
+    private CheckBox chkTheme = null!;
     private ToolStripMenuItem chkPsiphon = null!;
     private ProgressBar prgConnecting = null!;
     private TableLayoutPanel shell = null!;
+    private Panel connectionCard = null!;
+    private MenuStrip menu = null!;
+    private StatusStrip statusBar = null!;
 
     // Normal themed Windows button; the primary one is bold.
     private static Button ClassicButton(string text, bool primary = false)
@@ -69,7 +100,7 @@ partial class Form1
         var card = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, Margin = new Padding(3), Padding = new Padding(4), BackColor = Palette.LogBackground };
         card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         card.Paint += (_, e) => ControlPaint.DrawBorder3D(e.Graphics, card.ClientRectangle, Border3DStyle.Etched);
-        card.Controls.Add(new Label { Text = caption, AutoSize = true, Anchor = AnchorStyles.None, ForeColor = Palette.MutedText });
+        card.Controls.Add(new Label { Text = caption, AutoSize = true, Anchor = AnchorStyles.None, ForeColor = Palette.MutedText, Tag = Palette.MutedText });
         var value = new Label { Text = "-", AutoSize = true, Anchor = AnchorStyles.None, Font = new Font("Segoe UI", 11F, FontStyle.Bold), AccessibleName = caption };
         card.Controls.Add(value);
         row.Controls.Add(card, column, 0);
@@ -97,14 +128,10 @@ partial class Form1
         btnReset = ActionButton("↻", "Reset", "Reset order and connect");
         btnReset.AccessibleDescription = "Forget the learned speeds and order, then connect with Auto";
         btnReset.Click += btnReset_Click;
-        btnReset.BackColor = ColorTranslator.FromHtml("#E6DCFA"); // light violet: the brand action
-        btnReset.UseVisualStyleBackColor = false;
         btnNextProtocol = ActionButton("»", "Next", "Next protocol");
         btnNextProtocol.Enabled = false;
         btnNextProtocol.AccessibleDescription = "Stop the current protocol attempt and try the next one";
         btnNextProtocol.Click += btnNextProtocol_Click;
-        btnNextProtocol.BackColor = ColorTranslator.FromHtml("#D6ECF8"); // light sky: move on
-        btnNextProtocol.UseVisualStyleBackColor = false;
         var actionRow = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 1, Margin = new Padding(0, 6, 0, 6) };
         for (var i = 0; i < 3; i++) actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3)); // equal width at any window size
         actionRow.Controls.Add(btnConnect, 0, 0);
@@ -131,7 +158,7 @@ partial class Form1
         lblStatus = new Label { Text = "●  Disconnected", ForeColor = Palette.Disconnected, AutoSize = true, Font = new Font("Segoe UI", 10F, FontStyle.Bold), Margin = new Padding(0, 0, 0, 0), AccessibleName = "Connection status: Disconnected" };
         // Status bar along the bottom, with a sunken pane; no sizing grip since the size is locked.
         lblProxyInfo = new ToolStripStatusLabel($"Local proxy: 127.0.0.1:{Aether.ProxyPort} (HTTP + SOCKS5)") { Spring = false, TextAlign = ContentAlignment.MiddleLeft, BorderSides = ToolStripStatusLabelBorderSides.All, BorderStyle = Border3DStyle.SunkenOuter, AccessibleName = "Local proxy information" };
-        var statusBar = new StatusStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, SizingGrip = false };
+        statusBar = new StatusStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, SizingGrip = false };
         statusBar.Items.Add(lblProxyInfo);
         statusBar.Items.Add(new ToolStripStatusLabel($"AetherGui {Aether.AppVersion}") { Spring = true, TextAlign = ContentAlignment.MiddleRight });
         // Tall enough to show the classic chunky blocks.
@@ -152,7 +179,7 @@ partial class Form1
         chkStartup = new ToolStripMenuItem("&Connect on startup") { CheckOnClick = true };
         chkPsiphon = new ToolStripMenuItem("Open &Psiphon after connecting") { CheckOnClick = true };
 
-        var menu = new MenuStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, Dock = DockStyle.Top };
+        menu = new MenuStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, Dock = DockStyle.Top };
         menu.Items.AddRange([
             new ToolStripMenuItem("&Options", null, chkStartup, chkPsiphon),
             new ToolStripMenuItem("&Tools", null, btnCoreSettings, btnCoreInput, btnInfo),
@@ -189,7 +216,7 @@ partial class Form1
         exitPanel.Controls.Add(exitFlag);
         exitPanel.Controls.Add(exitText);
 
-        var controlLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 13, Margin = Padding.Empty };
+        var controlLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 14, Margin = Padding.Empty };
         controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // fit the panel, never the content
         for (var i = 0; i < 13; i++) controlLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         // The buttons sit right under the status so they stay in view; the rest scrolls if large text needs more room.
@@ -208,12 +235,19 @@ partial class Form1
         controlLayout.Controls.Add(chkTun, 0, 11);
         chkShowLog = new CheckBox { Text = "Show latest activity", AutoSize = true, Margin = new Padding(0, 4, 0, 2) };
         controlLayout.Controls.Add(chkShowLog, 0, 12);
+        chkTheme = new CheckBox
+        {
+            Name = "chkTheme", Text = "&Dark theme", AutoSize = true, Margin = new Padding(0, 4, 0, 6),
+            AccessibleName = "Dark theme", AccessibleDescription = "Checked uses Dark; unchecked uses Light. Windows contrast themes take priority."
+        };
+        controlLayout.Controls.Add(chkTheme, 0, 13);
 
         // Small sunken log of the latest lines that fills the space left under the controls.
         txtMiniLog = new RichTextBox
         {
             Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.Fixed3D, BackColor = Palette.LogBackground,
             Font = new Font("Courier New", 8.25F), ScrollBars = RichTextBoxScrollBars.Vertical, MinimumSize = new Size(0, 40),
+            DetectUrls = false, // RichEdit's fixed link color is unreadable on a dark background.
             TabStop = false, AccessibleName = "Latest activity", Visible = false // hidden until Show latest activity is ticked
         };
 
@@ -222,7 +256,7 @@ partial class Form1
         controlScroll.Controls.Add(txtMiniLog);
         controlScroll.Controls.Add(controlLayout);
 
-        var connectionCard = Card("connectionPanel");
+        connectionCard = Card("connectionPanel");
         connectionCard.Controls.Add(controlScroll);
 
         shell = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(8), ColumnCount = 1, RowCount = 1, BackColor = Palette.Background };

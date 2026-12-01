@@ -52,6 +52,7 @@ static class Program
         try
         {
             SystemProxy.Disable(); // leftover from a previous run that died with the machine (power loss, etc.)
+            TunMode.Cleanup(); // recover a stale same-boot TUN journal if the watchdog did not finish
             ApplicationConfiguration.Initialize();
             Application.Run(new Form1());
         }

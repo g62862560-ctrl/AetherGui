@@ -12,75 +12,72 @@ import 'core_options.dart';
 import 'core_settings_page.dart';
 import 'diagnostics.dart';
 import 'exit_info.dart';
+import 'palette.dart';
 import 'psiphon_countries.dart';
 import 'release_notes.dart';
+
+export 'palette.dart' show Palette;
+
+File get _settings => File('${Aether.dir}/settings.txt');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Aether.init();
-  runApp(
-    MaterialApp(
-      title: 'Aether VPN',
-      debugShowCheckedModeBanner: false,
-      theme: Palette.theme,
-      // Keeps layouts intact when the system font size is very large.
-      builder: (context, child) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(
-          textScaler: MediaQuery.textScalerOf(
-            context,
-          ).clamp(maxScaleFactor: 1.3),
-        ),
-        child: child!,
-      ),
-      home: const HomePage(),
-    ),
-  );
+  runApp(const AetherApp());
 }
 
-// One place for every color, and the dark theme built from them.
-abstract final class Palette {
-  // Neutrals lean toward the accent's violet so gray surfaces feel part of the brand.
-  static const background = Color(0xFF131119);
-  static const surface = Color(0xFF1D1A26);
-  static const accent = Color(0xFFB585FF); // neon purple
-  static const secondaryText = Color(
-    0xFFC3BED0,
-  ); // ~9:1 on surface, readable in sunlight
-  // Role colors for the secondary actions: Reset = accent (brand action), Next = sky (move on).
-  static const resetBg = Color(0xFF3B2A63);
-  static const nextBg = Color(0xFF1E3A4C);
-  static const next = Color(0xFF7DD3FC);
-  static const connected = Color(0xFF4ADE80); // neon green
-  static const connecting = Color(0xFFFBBF24);
-  static const disconnected = Color(0xFFF87171); // muted coral
+class AetherApp extends StatefulWidget {
+  const AetherApp({super.key});
 
-  static final theme = ThemeData(
-    brightness: Brightness.dark,
-    visualDensity: VisualDensity.compact,
-    scaffoldBackgroundColor: background,
-    colorScheme: ColorScheme.fromSeed(
-      seedColor: accent,
-      brightness: Brightness.dark,
-    ).copyWith(primary: accent, surface: background),
-    appBarTheme: const AppBarTheme(
-      backgroundColor: background,
-      surfaceTintColor: Colors.transparent,
+  @override
+  State<AetherApp> createState() => _AetherAppState();
+}
+
+class _AetherAppState extends State<AetherApp> {
+  late bool _dark = _readDarkTheme();
+
+  static bool _readDarkTheme() {
+    try {
+      return !RegExp(
+        r'^Theme=light\r?$',
+        multiLine: true,
+      ).hasMatch(_settings.readAsStringSync());
+    } on FileSystemException {
+      return true;
+    } on FormatException {
+      return true;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    title: 'Aether VPN',
+    debugShowCheckedModeBanner: false,
+    theme: Palette.lightTheme,
+    darkTheme: Palette.theme,
+    themeMode: _dark ? ThemeMode.dark : ThemeMode.light,
+    // Keeps layouts intact when the system font size is very large.
+    builder: (context, child) => MediaQuery(
+      data: MediaQuery.of(context).copyWith(
+        textScaler: MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 1.3),
+      ),
+      child: child!,
     ),
-    cardTheme: CardThemeData(
-      color: surface,
-      elevation: 0,
-      margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-    ),
-    listTileTheme: const ListTileThemeData(
-      contentPadding: EdgeInsets.zero,
-      subtitleTextStyle: TextStyle(color: secondaryText, fontSize: 13),
+    home: HomePage(
+      darkTheme: _dark,
+      onThemeChanged: (dark) {
+        setState(() => _dark = dark);
+      },
     ),
   );
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, this.darkTheme = true, this.onThemeChanged});
+
+  final bool darkTheme;
+  final ValueChanged<bool>? onThemeChanged;
+
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -139,7 +136,7 @@ class _HomePageState extends State<HomePage> {
       ? _stats[Aether.presets.indexWhere((p) => p.name == _route)]
       : null;
 
-  File get _settings => File('${Aether.dir}/settings.txt');
+  Color _ink(Color color) => Palette.foreground(context, color);
 
   @override
   void initState() {
@@ -333,8 +330,9 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
-  void _saveSettings() => _settings.writeAsStringSync(
+  void _saveSettings({bool? darkTheme}) => _settings.writeAsStringSync(
     'AutoConnect=${_autoConnect ? 1 : 0}\nPreset=$_preset\nScan=$_scan\n'
+    'Theme=${(darkTheme ?? widget.darkTheme) ? 'dark' : 'light'}\n'
     'Mode=${_vpn ? 'vpn' : 'proxy'}\n'
     'ShowActivity=${_showActivity ? 1 : 0}\n'
     'HttpPort=${Aether.httpPort}\nSocksPort=${Aether.socksPort}\n'
@@ -1251,8 +1249,8 @@ class _HomePageState extends State<HomePage> {
                     Text(
                       'Aether $_appVersion',
                       textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: Palette.secondaryText,
+                      style: TextStyle(
+                        color: _ink(Palette.secondaryText),
                         fontSize: 12,
                       ),
                     ),
@@ -1336,8 +1334,10 @@ class _HomePageState extends State<HomePage> {
     tooltip: 'Next protocol',
     icon: Icons.skip_next_rounded,
     label: 'Next',
-    background: Palette.nextBg,
-    foreground: Palette.next,
+    background: Theme.of(context).brightness == Brightness.dark
+        ? Palette.nextBg
+        : const Color(0xFFD8EEFF),
+    foreground: _ink(Palette.next),
     onPressed: busy ? _nextProtocol : null,
   );
 
@@ -1401,7 +1401,7 @@ class _HomePageState extends State<HomePage> {
         : null;
     return Row(
       children: [
-        const Icon(Icons.bolt_rounded, size: 20, color: Palette.accent),
+        Icon(Icons.bolt_rounded, size: 20, color: _ink(Palette.accent)),
         const SizedBox(width: 8),
         Flexible(child: Text(route, overflow: TextOverflow.ellipsis)),
         if (flag != null) ...[
@@ -1421,8 +1421,10 @@ class _HomePageState extends State<HomePage> {
     tooltip: 'Reset order and connect',
     icon: Icons.restart_alt_rounded,
     label: 'Reset',
-    background: Palette.resetBg,
-    foreground: Palette.accent,
+    background: Theme.of(context).brightness == Brightness.dark
+        ? Palette.resetBg
+        : Theme.of(context).colorScheme.primaryContainer,
+    foreground: _ink(Palette.accent),
     onPressed: busy ? null : _resetOrderAndConnect,
   );
 
@@ -1519,8 +1521,8 @@ class _HomePageState extends State<HomePage> {
             Text(
               'Only apps set to this proxy use Aether. Wi-Fi: long-press your network > '
               'Modify > Proxy: Manual > host 127.0.0.1, port ${Aether.httpPort}.',
-              style: const TextStyle(
-                color: Palette.secondaryText,
+              style: TextStyle(
+                color: _ink(Palette.secondaryText),
                 fontSize: 13,
               ),
             ),
@@ -1534,6 +1536,7 @@ class _HomePageState extends State<HomePage> {
 
   // Ping, success rate, average connect time and tries for the connected protocol; each value colored by meaning.
   Widget _statCards() {
+    final muted = _ink(Palette.secondaryText);
     final st = _connectedStat;
     final tested = _delay.isNotEmpty && _delay != 'not tested';
     final rate = st == null || st.tries == 0 ? null : st.ok * 100 ~/ st.tries;
@@ -1544,13 +1547,7 @@ class _HomePageState extends State<HomePage> {
           padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
           child: Column(
             children: [
-              Text(
-                label,
-                style: const TextStyle(
-                  fontSize: 11,
-                  color: Palette.secondaryText,
-                ),
-              ),
+              Text(label, style: TextStyle(fontSize: 11, color: muted)),
               const SizedBox(height: 4),
               FittedBox(
                 child: Text(
@@ -1558,7 +1555,7 @@ class _HomePageState extends State<HomePage> {
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w700,
-                    color: color,
+                    color: _ink(color),
                   ),
                 ),
               ),
@@ -1622,7 +1619,7 @@ class _HomePageState extends State<HomePage> {
           ),
           const SizedBox(height: 8),
           SwitchListTile(
-            secondary: const Icon(Icons.bolt_outlined, color: Palette.accent),
+            secondary: Icon(Icons.bolt_outlined, color: _ink(Palette.accent)),
             title: const Text('Auto-Connect on Startup'),
             value: _autoConnect,
             onChanged: (v) {
@@ -1631,13 +1628,13 @@ class _HomePageState extends State<HomePage> {
             },
           ),
           // Android, not the app, can block traffic while the VPN is down, so this opens its setting.
-          const ListTile(
-            leading: Icon(Icons.block_rounded, color: Palette.disconnected),
-            title: Text('Kill Switch'),
-            subtitle: Text(
+          ListTile(
+            leading: Icon(Icons.block_rounded, color: _ink(red)),
+            title: const Text('Kill Switch'),
+            subtitle: const Text(
               'Turn on "Always-on VPN" and "Block connections without VPN"',
             ),
-            trailing: Icon(Icons.open_in_new_rounded, size: 20),
+            trailing: const Icon(Icons.open_in_new_rounded, size: 20),
             onTap: Aether.vpnSettings,
           ),
           ListTile(
@@ -1676,7 +1673,9 @@ class _HomePageState extends State<HomePage> {
           _steps.last.$1,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: TextStyle(color: _steps.last.$2 ?? Palette.secondaryText),
+          style: TextStyle(
+            color: _ink(_steps.last.$2 ?? Palette.secondaryText),
+          ),
         ),
         children: [
           for (final (i, (text, color)) in _steps.indexed)
@@ -1726,11 +1725,11 @@ class _HomePageState extends State<HomePage> {
                   for (var d = 0; d < 3; d++)
                     Opacity(
                       opacity: 0.3 + 0.7 * _pulse(t - d / 3),
-                      child: const SizedBox.square(
+                      child: SizedBox.square(
                         dimension: 5,
                         child: DecoratedBox(
                           decoration: BoxDecoration(
-                            color: orange,
+                            color: _ink(orange),
                             shape: BoxShape.circle,
                           ),
                         ),
@@ -1739,13 +1738,13 @@ class _HomePageState extends State<HomePage> {
                 ],
               ),
             )
-          : const Icon(Icons.check_rounded, size: 20, color: seaGreen);
+          : Icon(Icons.check_rounded, size: 20, color: _ink(seaGreen));
     }
     return color == red
-        ? const Icon(Icons.close_rounded, size: 20, color: red)
+        ? Icon(Icons.close_rounded, size: 20, color: _ink(red))
         : color == orange
-        ? const Icon(Icons.stop_rounded, size: 20, color: orange)
-        : const Icon(Icons.check_rounded, size: 20, color: seaGreen);
+        ? Icon(Icons.stop_rounded, size: 20, color: _ink(orange))
+        : Icon(Icons.check_rounded, size: 20, color: _ink(seaGreen));
   }
 
   // The latest failure, in the core's own words: selectable and copyable for reporting.
@@ -1755,16 +1754,16 @@ class _HomePageState extends State<HomePage> {
     child: Container(
       padding: const EdgeInsets.fromLTRB(20, 8, 8, 8),
       decoration: BoxDecoration(
-        color: red.withValues(alpha: 0.10),
+        color: _ink(red).withValues(alpha: 0.10),
         borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: red.withValues(alpha: 0.5)),
+        border: Border.all(color: _ink(red).withValues(alpha: 0.5)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              const Icon(Icons.error_outline_rounded, color: red),
+              Icon(Icons.error_outline_rounded, color: _ink(red)),
               const SizedBox(width: 12),
               Expanded(child: SelectableText(error)),
               IconButton(
@@ -1838,18 +1837,23 @@ class _HomePageState extends State<HomePage> {
   Widget _settingsPage(BuildContext context) {
     final busy = _ct != null;
 
-    // A white line above each section title separates the sections.
+    final theme = Theme.of(context);
     Widget section(String title) => Padding(
       padding: const EdgeInsets.fromLTRB(4, 24, 4, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Divider(color: Colors.white, height: 1),
+          Divider(
+            color: theme.brightness == Brightness.dark
+                ? Colors.white
+                : theme.dividerColor,
+            height: 1,
+          ),
           const SizedBox(height: 16),
           Text(
             title,
-            style: const TextStyle(
-              color: Palette.accent,
+            style: TextStyle(
+              color: theme.colorScheme.primary,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -1861,6 +1865,26 @@ class _HomePageState extends State<HomePage> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
         children: [
+          if (widget.onThemeChanged case final onThemeChanged?) ...[
+            section('Appearance'),
+            SwitchListTile(
+              visualDensity: VisualDensity.standard,
+              title: const Text('Theme'),
+              subtitle: Text(widget.darkTheme ? 'Dark' : 'Light'),
+              value: widget.darkTheme,
+              onChanged: (dark) {
+                try {
+                  _saveSettings(darkTheme: dark);
+                } on FileSystemException {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Could not save theme.')),
+                  );
+                  return;
+                }
+                onThemeChanged(dark);
+              },
+            ),
+          ],
           section('Connection'),
           DropdownButtonFormField<String>(
             key: ValueKey('psiphon-country-${_coreOptions.psiphonRegion}'),
@@ -2064,9 +2088,9 @@ class _HomePageState extends State<HomePage> {
             },
           ),
           section('Diagnostics'),
-          const Text(
+          Text(
             'Reports stay on this device unless you copy them. Credentials and common tokens are redacted, and only recent activity is retained.',
-            style: TextStyle(color: Palette.secondaryText),
+            style: TextStyle(color: _ink(Palette.secondaryText)),
           ),
           const SizedBox(height: 8),
           Wrap(
@@ -2122,9 +2146,10 @@ class _HomePageState extends State<HomePage> {
                                   ? 'Waiting for logs...'
                                   : _lines[i].$1,
                               style: TextStyle(
-                                color: _lines.isEmpty
-                                    ? Palette.secondaryText
-                                    : _lines[i].$2 ?? Palette.secondaryText,
+                                color: _ink(
+                                  (_lines.isEmpty ? null : _lines[i].$2) ??
+                                      Palette.secondaryText,
+                                ),
                                 fontFamily: 'monospace',
                                 fontSize: 12,
                                 height: 1.45,

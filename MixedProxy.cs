@@ -17,7 +17,7 @@ static class MixedProxy
 
     private static async Task AcceptAsync(TcpListener listener, CancellationToken ct)
     {
-        try { while (true) _ = HandleAsync(await listener.AcceptTcpClientAsync(ct), ct); }
+        try { while (true) _ = HandleAsync(await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false), ct); }
         catch (OperationCanceledException) { }
         finally { listener.Stop(); }
     }
@@ -36,9 +36,23 @@ static class MixedProxy
                 var tunnel = core.GetStream();
                 await tunnel.WriteAsync(first, ct);
                 // shortcut: either side closing ends both (no half-close); fine for browsers and CONNECT, revisit if a client needs half-close.
-                await Task.WhenAny(app.CopyToAsync(tunnel, ct), tunnel.CopyToAsync(app, ct));
+                var outbound = app.CopyToAsync(tunnel, ct);
+                var inbound = tunnel.CopyToAsync(app, ct);
+                var completed = await Task.WhenAny(outbound, inbound);
+                // Close both ends before observing the other copy; it could still be blocked on a read.
+                client.Close();
+                core.Close();
+                var other = completed == outbound ? inbound : outbound;
+                try { await other; }
+                catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException) { }
+                await completed;
             }
-            catch { } // a dropped connection or a core not up yet only ends this one connection
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                // Do not log request data or emit an activity entry for each local client failure.
+                System.Diagnostics.Trace.WriteLine($"[MixedProxy] Connection ended: {ex.GetType().Name}");
+            }
         }
     }
 }

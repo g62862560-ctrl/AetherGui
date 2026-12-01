@@ -1,6 +1,11 @@
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text.Json;
 using Microsoft.Win32;
 
 namespace AetherGui;
@@ -45,8 +50,63 @@ static class TunMode
         get { using var id = WindowsIdentity.GetCurrent(); return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator); }
     }
 
+    private const string JournalKey = @"SOFTWARE\AetherGui.TunRecovery";
+    private const int InvalidParameter = 87;
+    private const int NotFound = 1168;
+    private const int AlreadyExists = 5010;
+    private const int StaticProtocol = 3; // MIB_IPPROTO_NETMGMT
     private static Process? _proc;
-    private static bool _routesAdded;
+    private static RouteSession? _session;
+
+    internal sealed record OwnedRoute(Guid AdapterId, string Prefix, string Gateway, long AddStarted, long AddFinished,
+        uint? ObservedProtocol = null, uint? ObservedOrigin = null)
+    {
+        public bool IsValid => AdapterId != Guid.Empty && AddStarted >= 0 && AddFinished >= AddStarted
+            && (TunRoutes.Contains(Prefix) ? Gateway == "0.0.0.0" : Bypass.Contains(Prefix)
+                && IPAddress.TryParse(Gateway, out var address) && address.AddressFamily == AddressFamily.InterNetwork
+                && address.ToString() == Gateway && !address.Equals(IPAddress.Any));
+
+        internal bool Matches(uint metric, uint protocol, uint origin, uint age, long now)
+        {
+            // shortcut: the stack exposes only a seconds-resolution age, not a unique route owner ID.
+            var ageMs = age * 1000L;
+            return metric == 1 && protocol == ObservedProtocol && origin == ObservedOrigin && now >= AddFinished
+                && ageMs >= now - AddFinished - 2000 && ageMs <= now - AddStarted + 1000;
+        }
+    }
+
+    private sealed record RouteSession(int OwnerPid, long OwnerStarted, int HelperPid, long HelperStarted, List<OwnedRoute> Routes);
+
+    // MIB_IPFORWARD_ROW2 with only the IPv4 parts of the two SOCKADDR_INET unions exposed.
+    [StructLayout(LayoutKind.Explicit, Size = 104)]
+    private struct RouteRow
+    {
+        [FieldOffset(0)] public ulong InterfaceLuid;
+        [FieldOffset(12)] public ushort PrefixFamily;
+        [FieldOffset(16)] public uint PrefixAddress;
+        [FieldOffset(40)] public byte PrefixLength;
+        [FieldOffset(44)] public ushort NextHopFamily;
+        [FieldOffset(48)] public uint NextHopAddress;
+        [FieldOffset(72)] public byte SitePrefixLength;
+        [FieldOffset(84)] public uint Metric;
+        [FieldOffset(88)] public uint Protocol;
+        [FieldOffset(92)] public byte Loopback;
+        [FieldOffset(93)] public byte AutoconfigureAddress;
+        [FieldOffset(94)] public byte Publish;
+        [FieldOffset(96)] public uint Age;
+        [FieldOffset(100)] public uint Origin;
+    }
+
+    [DllImport("iphlpapi.dll")]
+    private static extern int ConvertInterfaceGuidToLuid(in Guid interfaceGuid, out ulong luid);
+    [DllImport("iphlpapi.dll")]
+    private static extern void InitializeIpForwardEntry(out RouteRow row);
+    [DllImport("iphlpapi.dll")]
+    private static extern int GetIpForwardEntry2(ref RouteRow row);
+    [DllImport("iphlpapi.dll")]
+    private static extern int CreateIpForwardEntry2(in RouteRow row);
+    [DllImport("iphlpapi.dll")]
+    private static extern int DeleteIpForwardEntry2(in RouteRow row);
 
     internal static string PowerShell(string script)
     {
@@ -64,30 +124,65 @@ static class TunMode
 
     // Interface and next hop of the active default route on a real adapter: another TUN
     // (sing-box, a VPN) must not be mistaken for the physical one.
-    private static (string Name, string Gateway)? PhysicalRoute()
+    private static (Guid Id, string Gateway)? PhysicalRoute()
     {
         const string cmd =
-            "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric; " +
+            "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore | Sort-Object RouteMetric; " +
             "foreach ($x in $r) { $a = Get-NetAdapter -InterfaceIndex $x.InterfaceIndex -ErrorAction SilentlyContinue; " +
-            "if (-not $a) { continue }; " +
+            "if (-not $a -or $x.NextHop -eq '0.0.0.0') { continue }; " +
             "if ($a.InterfaceDescription -match 'Wintun' -or $a.Name -match 'tun') { continue }; " +
-            "Write-Output ($a.Name + '|' + $x.NextHop); break }";
+            "Write-Output ($a.InterfaceGuid.ToString() + '|' + $x.NextHop); break }";
         var parts = PowerShell(cmd).Trim().Split('|');
-        return parts.Length == 2 && parts[0].Length > 0 && parts[1] is not ("0.0.0.0" or "")
-            ? (parts[0], parts[1]) : null;
+        return parts.Length == 2 && Guid.TryParse(parts[0], out var guid) && guid != Guid.Empty
+            ? (guid, parts[1]) : null;
     }
 
     internal static string PsLiteral(string value) => "'" + value.Replace("'", "''") + "'";
 
-    private static HashSet<string> RoutesOn(string iface, string gateway)
+    private static RouteRow ToRow(OwnedRoute route, ulong luid)
     {
-        var cmd = "Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop | " +
-                  "Where-Object { $_.InterfaceAlias -eq " + PsLiteral(iface) +
-                  " -and $_.NextHop -eq " + PsLiteral(gateway) + " } | Select-Object -ExpandProperty DestinationPrefix";
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var line in PowerShell(cmd).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-            set.Add(line.Trim());
-        return set;
+        InitializeIpForwardEntry(out var row);
+        var prefix = route.Prefix.Split('/');
+        row.InterfaceLuid = luid;
+        row.PrefixFamily = row.NextHopFamily = (ushort)AddressFamily.InterNetwork;
+        row.PrefixAddress = BitConverter.ToUInt32(IPAddress.Parse(prefix[0]).GetAddressBytes());
+        row.PrefixLength = byte.Parse(prefix[1]);
+        row.NextHopAddress = BitConverter.ToUInt32(IPAddress.Parse(route.Gateway).GetAddressBytes());
+        row.SitePrefixLength = row.PrefixLength;
+        row.Metric = 1;
+        row.Protocol = StaticProtocol;
+        row.Loopback = row.AutoconfigureAddress = row.Publish = 0;
+        return row;
+    }
+
+    private static void AddRoutes(Guid adapter, string gateway, string[] prefixes, RegistryKey journal, RouteSession session)
+    {
+        var status = ConvertInterfaceGuidToLuid(adapter, out var luid);
+        if (status != 0) throw new Win32Exception(status);
+        foreach (var prefix in prefixes)
+        {
+            var route = new OwnedRoute(adapter, prefix, gateway, 0, 0);
+            if (!route.IsValid) throw new InvalidOperationException("Invalid TUN route target.");
+            var row = ToRow(route, luid);
+            status = GetIpForwardEntry2(ref row);
+            if (status == 0) continue; // An existing route belongs to whoever installed it.
+            if (status != NotFound) throw new Win32Exception(status);
+            row = ToRow(route, luid);
+            var started = Environment.TickCount64;
+            var created = CreateIpForwardEntry2(row);
+            var finished = Environment.TickCount64;
+            if (created != 0 && created != AlreadyExists) throw new Win32Exception(created);
+            status = GetIpForwardEntry2(ref row);
+            if (status != 0) throw new Win32Exception(status);
+            if (created != 0) continue;
+            // shortcut: death before confirmation can leave one route, until Windows provides transactional route ownership.
+            // Origin is set by the stack and ignored on create, so retain what the read returned.
+            route = route with { AddStarted = started, AddFinished = finished, ObservedProtocol = row.Protocol, ObservedOrigin = row.Origin };
+            if (!route.Matches(row.Metric, row.Protocol, row.Origin, row.Age, Environment.TickCount64))
+                throw new InvalidOperationException("Could not confirm the newly created TUN route.");
+            session.Routes.Add(route);
+            SaveSession(journal, session);
+        }
     }
 
     // Wintun never answers duplicate-address detection, so the address lingers Tentative for a moment;
@@ -96,8 +191,10 @@ static class TunMode
         PowerShell("Get-NetIPAddress -InterfaceAlias " + Adapter + " -AddressFamily IPv4 -ErrorAction SilentlyContinue | " +
                    "Select-Object -First 1 -ExpandProperty AddressState").Trim() == "Preferred";
 
-    private static bool AdapterUp() =>
-        NetworkInterface.GetAllNetworkInterfaces().Any(n => n.Name == Adapter && n.OperationalStatus == OperationalStatus.Up);
+    private static NetworkInterface? FindAdapter() => NetworkInterface.GetAllNetworkInterfaces()
+        .SingleOrDefault(n => string.Equals(n.Name, Adapter, StringComparison.OrdinalIgnoreCase));
+
+    private static bool AdapterUp() => FindAdapter()?.OperationalStatus == OperationalStatus.Up;
 
     // netsh writes its errors to stdout, not stderr.
     private static bool Netsh(string args, Action<string> log)
@@ -111,18 +208,56 @@ static class TunMode
         return false;
     }
 
-    private static void NetshQuiet(string args)
+    private static readonly object Sync = new();
+
+    private static void WithJournal(Action<RegistryKey> action)
     {
+        // Unlike the GUI's single-instance mutex, this also serializes an exiting watchdog.
+        using var mutex = new Mutex(false, @"Global\AetherGui.TunRecovery");
         try
         {
-            using var p = Process.Start(new ProcessStartInfo("netsh.exe", "interface ipv4 " + args)
-            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
-            p.WaitForExit(3000);
+            if (!mutex.WaitOne(TimeSpan.FromSeconds(30))) throw new TimeoutException("TUN recovery is busy.");
         }
-        catch { }
+        catch (AbandonedMutexException) { }
+        try
+        {
+            // Admin-only, and tied to the boot like the ActiveStore routes it records.
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var key = machine.CreateSubKey(JournalKey,
+                RegistryKeyPermissionCheck.ReadWriteSubTree, RegistryOptions.Volatile);
+            action(key);
+        }
+        finally { mutex.ReleaseMutex(); }
     }
 
-    private static readonly object Sync = new();
+    private static RouteSession? ReadSession(RegistryKey key)
+    {
+        var value = key.GetValue("Session");
+        if (value is null) return null;
+        if (value is string json && JsonSerializer.Deserialize<RouteSession>(json) is { } session
+            && session.OwnerPid > 0 && session.OwnerStarted > 0 && session.HelperPid > 0 && session.HelperStarted > 0
+            && session.Routes is not null && session.Routes.Count <= Bypass.Length + TunRoutes.Length
+            && session.Routes.All(r => r is { IsValid: true, ObservedProtocol: not null, ObservedOrigin: not null })) return session;
+        throw new InvalidOperationException("Invalid TUN recovery journal; no routes were removed.");
+    }
+
+    private static void SaveSession(RegistryKey key, RouteSession session) =>
+        key.SetValue("Session", JsonSerializer.Serialize(session), RegistryValueKind.String);
+
+    private static Process? GetOwnedProcess(int pid, long started)
+    {
+        Process process;
+        try { process = Process.GetProcessById(pid); }
+        catch (ArgumentException) { return null; }
+        try
+        {
+            if (!process.HasExited && process.StartTime.ToUniversalTime().Ticks == started) return process;
+        }
+        catch (InvalidOperationException) when (process.HasExited) { }
+        catch { process.Dispose(); throw; }
+        process.Dispose();
+        return null;
+    }
 
     public static Task EnableAsync(int port, Action<string> log, CancellationToken ct) => Task.Run(() =>
     {
@@ -136,107 +271,128 @@ static class TunMode
 
     public static void Enable(int port, Action<string> log)
     {
-        try { EnableCore(port, log); }
-        catch (Exception ex)
+        lock (Sync)
         {
-            log("TUN setup failed: " + ex.Message);
-            try { Disable(); } catch (Exception cleanup) { log("TUN cleanup failed: " + cleanup.Message); }
+            try
+            {
+                if (_proc is { HasExited: false }) return;
+                if (!IsAdmin) { log("TUN mode needs 'Run as administrator'."); return; }
+                WithJournal(key =>
+                {
+                    DisableCore(key);
+                    if (!Recover(key)) throw new InvalidOperationException("Another Aether process owns TUN mode.");
+                    if (!Available) { log("TUN mode unavailable: tun2socks.exe / wintun.dll missing beside the app."); return; }
+                    try { EnableCore(port, log, key); }
+                    catch
+                    {
+                        try { DisableCore(key); }
+                        catch (Exception cleanup) { log("TUN cleanup failed: " + cleanup.Message); }
+                        throw;
+                    }
+                });
+            }
+            catch (Exception ex) { log("TUN setup failed: " + ex.Message); }
         }
     }
 
-    private static void EnableCore(int port, Action<string> log)
+    private static void EnableCore(int port, Action<string> log, RegistryKey journal)
     {
-        if (_proc is { HasExited: false }) return;
-        if (!Available) { log("TUN mode unavailable: tun2socks.exe / wintun.dll missing beside the app."); return; }
-        if (!IsAdmin) { log("TUN mode needs 'Run as administrator'."); return; }
-        var route = PhysicalRoute();
-        if (route is null) { log("TUN mode: no physical default route found (another tunnel owns it)."); return; }
-        _proc?.Dispose();
-        try
+        var route = PhysicalRoute() ?? throw new InvalidOperationException("No physical default route found.");
+        // Never reconfigure an existing adapter by alias, or take over an unjournaled helper.
+        if (FindAdapter() is not null) throw new InvalidOperationException($"An unowned {Adapter} adapter already exists.");
+        var psi = new ProcessStartInfo(Exe)
         {
-            var psi = new ProcessStartInfo(Exe)
-            {
-                WorkingDirectory = Dir, UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardOutput = true, RedirectStandardError = true
-            };
-            foreach (var arg in new[] { "-d", Adapter, "-p", $"socks5://127.0.0.1:{port}", "--loglevel", "silent" })
-                psi.ArgumentList.Add(arg);
-            _proc = new Process { StartInfo = psi };
-            if (!_proc.Start()) throw new InvalidOperationException("tun2socks did not start");
-        }
-        catch (Exception ex) { log($"TUN start failed: {ex.Message}"); Disable(); return; }
+            WorkingDirectory = Dir, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "-d", Adapter, "-p", $"socks5://127.0.0.1:{port}", "--loglevel", "silent" })
+            psi.ArgumentList.Add(arg);
+        _proc = Process.Start(psi) ?? throw new InvalidOperationException("tun2socks did not start.");
+        using var owner = Process.GetCurrentProcess();
+        _session = new(owner.Id, owner.StartTime.ToUniversalTime().Ticks, _proc.Id, _proc.StartTime.ToUniversalTime().Ticks, []);
+        SaveSession(journal, _session);
 
-        for (var i = 0; i < 20 && _proc is { HasExited: false } && !AdapterUp(); i++) Thread.Sleep(250);
-        if (_proc.HasExited) { log($"TUN start failed: tun2socks exited ({_proc.ExitCode})."); _proc.Dispose(); _proc = null; return; }
-        if (!AdapterUp()) { log("TUN start failed: the Wintun adapter never came up."); Disable(); return; }
+        for (var i = 0; i < 20 && !_proc.HasExited && !AdapterUp(); i++) Thread.Sleep(250);
+        if (_proc.HasExited) throw new InvalidOperationException($"tun2socks exited ({_proc.ExitCode}).");
+        if (!AdapterUp()) throw new InvalidOperationException("The Wintun adapter never came up.");
 
         if (!Netsh($"set address name=\"{Adapter}\" static {Ip} {Mask}", log)
-            || !Netsh($"set dnsservers name=\"{Adapter}\" static {Dns} primary", log))
-        { Disable(); return; }
-        if (!Netsh($"set interface \"{Adapter}\" metric=1", log))
-        { Disable(); return; } // the effective cost is route + interface metric
+            || !Netsh($"set dnsservers name=\"{Adapter}\" static {Dns} primary", log)
+            || !Netsh($"set interface \"{Adapter}\" metric=1", log))
+        { DisableCore(journal); return; }
         for (var i = 0; i < 20 && !AddressPreferred(); i++) Thread.Sleep(250);
-        if (!AddressPreferred()) { log("TUN setup failed: the adapter address never became usable."); Disable(); return; }
+        if (!AddressPreferred()) throw new InvalidOperationException("The adapter address never became usable.");
 
-        var existing = RoutesOn(route.Value.Name, route.Value.Gateway);
-        _routesAdded = true; // include partial setup in cleanup on failure
-        foreach (var prefix in Bypass)
-            if (!existing.Contains(prefix)
-                && !Netsh($"add route {prefix} \"{route.Value.Name}\" {route.Value.Gateway} metric=1 store=active", log))
-            { Disable(); return; }
-        // Wintun is a layer-3 device, not a gateway at its own address. On-link /1 routes
-        // beat the physical default without replacing it; specific endpoint bypasses still win.
-        foreach (var prefix in TunRoutes)
-            if (!RoutesOn(Adapter, "0.0.0.0").Contains(prefix)
-                && !Netsh($"add route {prefix} \"{Adapter}\" nexthop=0.0.0.0 metric=1 store=active", log))
-            { Disable(); return; }
-        var missingTun = TunRoutes.Except(RoutesOn(Adapter, "0.0.0.0")).ToArray();
-        var missingBypass = Bypass.Except(RoutesOn(route.Value.Name, route.Value.Gateway)).ToArray();
-        if (missingTun.Length > 0 || missingBypass.Length > 0)
-        {
-            log("TUN setup failed: missing on-link routes: " + string.Join(", ", missingTun)
-                + "; missing bypass routes: " + string.Join(", ", missingBypass));
-            Disable(); return;
-        }
+        var adapterId = NetworkInterface.GetAllNetworkInterfaces().Single(n => n.Name == Adapter).Id;
+        AddRoutes(route.Id, route.Gateway, Bypass, journal, _session);
+        // On-link /1 routes beat the physical default without replacing it.
+        AddRoutes(Guid.Parse(adapterId), "0.0.0.0", TunRoutes, journal, _session);
         log("TUN mode on: IPv4 routes configured (Cloudflare ranges bypass the tunnel; IPv6 is not tunneled).");
     }
 
     public static void Disable()
     {
-        lock (Sync) DisableCore();
-    }
-
-    private static void DisableCore()
-    {
-        var proc = _proc;
-        _proc = null;
-        if (proc is not null)
+        lock (Sync)
         {
-            try { if (!proc.HasExited) { proc.Kill(true); proc.WaitForExit(3000); } } catch { }
-            proc.Dispose();
+            if (_proc is null && _session is null) return;
+            try { WithJournal(DisableCore); }
+            catch (Exception ex) { Trace.TraceWarning("TUN cleanup failed: " + ex.Message); }
         }
-        if (!_routesAdded) return;
-        _routesAdded = false;
-        RemoveRoutes();
     }
 
-    // Crash cleanup: also runs in the watchdog copy, which never has a live _proc reference.
+    private static void DisableCore(RegistryKey key)
+    {
+        if (_proc is not null)
+        {
+            if (!Aether.StopProcess(_proc, message => Trace.WriteLine(message)))
+                throw new InvalidOperationException("Could not stop the owned tun2socks process.");
+            _proc.Dispose();
+            _proc = null;
+        }
+        if (_session is null) return;
+        RemoveRoutes(_session.Routes);
+        key.DeleteValue("Session", throwOnMissingValue: false);
+        _session = null;
+    }
+
+    // The watchdog may be late. A live journal owner always wins, even across login sessions.
     public static void Cleanup()
     {
-        foreach (var p in Process.GetProcessesByName("tun2socks"))
-            try { if (p.MainModule?.FileName == Exe) { p.Kill(true); p.WaitForExit(3000); } } catch { }
-        RemoveRoutes();
+        try { if (IsAdmin) WithJournal(key => Recover(key)); }
+        catch (Exception ex) { Trace.TraceWarning("TUN recovery failed: " + ex.Message); }
     }
 
-    private static void RemoveRoutes()
+    private static bool Recover(RegistryKey key)
     {
-        if (!IsAdmin) return; // editing routes needs elevation
-        NetshQuiet($"delete route 0.0.0.0/0 \"{Adapter}\" {Ip}"); // legacy route
-        foreach (var prefix in TunRoutes)
-            NetshQuiet($"delete route {prefix} \"{Adapter}\" nexthop=0.0.0.0 store=active");
-        var route = PhysicalRoute();
-        if (route is not null)
-            foreach (var prefix in Bypass)
-                NetshQuiet($"delete route {prefix} \"{route.Value.Name}\" {route.Value.Gateway}");
+        var session = ReadSession(key);
+        if (session is null) return true;
+        using var owner = GetOwnedProcess(session.OwnerPid, session.OwnerStarted);
+        if (owner is not null) return false;
+        using var helper = GetOwnedProcess(session.HelperPid, session.HelperStarted);
+        if (helper is not null && (!ProcessOwnership.MatchesExecutable(helper, Exe)
+            || !Aether.StopProcess(helper, message => Trace.WriteLine(message))))
+            throw new InvalidOperationException("Could not confirm and stop the journaled tun2socks process.");
+        RemoveRoutes(session.Routes);
+        key.DeleteValue("Session", throwOnMissingValue: false);
+        return true;
+    }
+
+    private static void RemoveRoutes(IEnumerable<OwnedRoute> routes)
+    {
+        foreach (var route in routes.Reverse())
+        {
+            // A missing adapter is safer to skip than substituting the current default.
+            var status = ConvertInterfaceGuidToLuid(route.AdapterId, out var luid);
+            if (status is NotFound or InvalidParameter) continue; // Unknown interface GUID.
+            if (status != 0) throw new Win32Exception(status);
+            var row = ToRow(route, luid);
+            status = GetIpForwardEntry2(ref row);
+            if (status == NotFound) continue;
+            if (status != 0) throw new Win32Exception(status);
+            if (!route.Matches(row.Metric, row.Protocol, row.Origin, row.Age, Environment.TickCount64)) continue;
+            // The kernel deletes by route key, not by age; concurrent exact replacements cannot be locked out.
+            status = DeleteIpForwardEntry2(row);
+            if (status != 0 && status != NotFound) throw new Win32Exception(status);
+        }
     }
 }

@@ -55,7 +55,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
   testWidgets(
-    'VPN revocation stops the connection and explains what happened',
+    'VPN revocation offers a manual retry that starts a new attempt',
     (tester) async {
       final dir = Directory.systemTemp.createTempSync('aether-revoked-');
       Aether.dir = dir.path;
@@ -85,49 +85,98 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('Another VPN took over'), findsWidgets);
-      expect(find.byKey(const Key('reconnectVpn')), findsOneWidget);
+      final takeover = find.textContaining('Another VPN took over');
+      final reconnect = find.byKey(const Key('reconnectVpn'));
+      final missingCore = find.textContaining('aether binary missing');
+      expect(takeover, findsWidgets);
+      expect(reconnect, findsOneWidget);
+      expect(find.text('Reconnect Aether'), findsOneWidget);
+      expect(missingCore, findsNothing);
+
+      await tester.ensureVisible(reconnect);
+      await tester.tap(reconnect);
+      await tester.pumpAndSettle();
+
+      expect(missingCore, findsOneWidget);
+      expect(takeover, findsNothing);
+      expect(reconnect, findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
-  testWidgets('requested VPN stop does not look like a takeover', (
-    tester,
-  ) async {
-    final dir = Directory.systemTemp.createTempSync('aether-vpn-stop-');
-    Aether.dir = dir.path;
-    Aether.exe = '${dir.path}/missing-core';
-    const channel = MethodChannel('aether');
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(channel, (_) async => null);
-    addTearDown(() {
-      messenger.setMockMethodCallHandler(channel, null);
-      dir.deleteSync(recursive: true);
-    });
-    await tester.pumpWidget(
-      MaterialApp(theme: Palette.theme, home: const HomePage()),
-    );
-    await tester.pumpAndSettle();
+  testWidgets(
+    'native VPN lifecycle reports phases without takeover on requested stop',
+    (tester) async {
+      final dir = Directory.systemTemp.createTempSync('aether-vpn-stop-');
+      Aether.dir = dir.path;
+      Aether.exe = '${dir.path}/missing-core';
+      const channel = MethodChannel('aether');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (_) async => null);
+      String? report;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          report = (call.arguments as Map)['text'] as String;
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+        dir.deleteSync(recursive: true);
+      });
+      await tester.pumpWidget(
+        MaterialApp(theme: Palette.theme, home: const HomePage()),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      final copyReport = find.byKey(const Key('copyDiagnostics'));
+      await tester.scrollUntilVisible(
+        copyReport,
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(copyReport);
+      await tester.pumpAndSettle();
 
-    await messenger.handlePlatformMessage(
-      'aether',
-      const StandardMethodCodec().encodeMethodCall(
-        const MethodCall('vpnState', {
-          'state': 'disconnected',
-          'owned': false,
-          'reason': 'requested',
-        }),
-      ),
-      (_) {},
-    );
-    await tester.pumpAndSettle();
+      for (final (state, phase) in [
+        ('starting', 'startingVpn'),
+        ('connected', 'connected'),
+        ('stopping', 'stopping'),
+        ('disconnected', 'disconnected'),
+      ]) {
+        await messenger.handlePlatformMessage(
+          'aether',
+          const StandardMethodCodec().encodeMethodCall(
+            MethodCall('vpnState', {
+              'state': state,
+              'owned': state == 'connected',
+              'error': null,
+              'reason': state == 'disconnected' ? 'requested' : null,
+            }),
+          ),
+          (_) {},
+        );
+        report = null;
+        await tester.tap(copyReport);
+        await tester.pump();
+        expect(report, contains('Connection state: $phase\n'));
+        expect(report, isNot(contains('Another VPN took over')));
+      }
 
-    expect(find.textContaining('Another VPN took over'), findsNothing);
-    expect(find.byKey(const Key('reconnectVpn')), findsNothing);
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel('Connect'), findsOneWidget);
+      expect(find.textContaining('Another VPN took over'), findsNothing);
+      expect(find.byKey(const Key('reconnectVpn')), findsNothing);
+      expect(find.textContaining('aether binary missing'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('a failed connect shows its error on home until dismissed', (
     tester,
