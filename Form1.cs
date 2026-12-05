@@ -256,12 +256,19 @@ public partial class Form1 : Form
             if (_process is not null)
                 throw new InvalidOperationException("Previous core has not exited; reconnect blocked.");
         }
-        var proc = _process = Aether.Start(p, Log, _coreOptions, scan);
+        var readyMarker = Aether.ReadyMarker(p);
+        bool coreReady = readyMarker is null, dropped = false;
+        var proc = _process = Aether.Start(p, line =>
+        {
+            if (!coreReady && line.Contains(readyMarker!)) coreReady = true;
+            if (_connected && Aether.IsTunnelDrop(line)) dropped = true;
+            Log(line);
+        }, _coreOptions, scan);
         if (proc is null) return;
 
         var took = Stopwatch.StartNew();
         var realDelayTest = Aether.RealDelayTest;
-        var (connected, ms) = await Aether.WaitConnectedAsync(proc, startupSeconds, ct, realDelayTest);
+        var (connected, ms) = await Aether.WaitConnectedAsync(proc, startupSeconds, ct, realDelayTest, () => coreReady);
         _connectMs[Array.IndexOf(Aether.Presets, p)] = connected ? (int)took.ElapsedMilliseconds : -1;
         SaveSetting("ConnectMs", Aether.FormatConnectMs(_connectMs));
         var index = Array.IndexOf(Aether.Presets, p);
@@ -306,7 +313,26 @@ public partial class Form1 : Form
         {
             UpdateProxyInfo();
             SetStat(statPing, "not tested", Palette.MutedText);
-            while (!proc.HasExited) await Task.Delay(1000, ct);
+            while (!proc.HasExited)
+            {
+                await Task.Delay(1000, ct);
+                if (!dropped) continue;
+                // The core reconnects on its own, but a Psiphon exit may never print "ready" again,
+                // so only a passing light check proves the tunnel is back.
+                SetStatus($"Reconnecting: {p.Name}", Palette.Connecting);
+                Log($"{p.Name}: tunnel dropped; waiting for the core to reconnect...", Palette.Connecting);
+                var deadline = DateTime.UtcNow.AddSeconds(60);
+                var back = false;
+                while (!back && !proc.HasExited && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(5000, ct);
+                    back = await Aether.PingAsync(ct) is not null;
+                }
+                if (!back) break;
+                dropped = false;
+                SetStatus($"Connected: {p.Name}", Palette.Connected);
+                Log($"{p.Name}: tunnel is back.", Palette.Connected);
+            }
         }
         else
         {

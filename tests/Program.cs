@@ -282,6 +282,16 @@ static class Checks
         // release.sh ships the aether.exe beside the GUI, so it must be the pinned core (absent in CI: *.exe is ignored).
         var bundledCore = Aether.InstalledCoreVersionAsync(CancellationToken.None).GetAwaiter().GetResult();
         if (bundledCore is not null) Check(bundledCore == Aether.PinnedCoreVersion, "Bundled aether.exe is the pinned version");
+        string? Marker(string name) => Aether.ReadyMarker(Aether.Presets.First(x => x.Name == name));
+        Check(Marker("MASQUE HTTP/2 → Psiphon") == "psiphon is ready" && Marker("Psiphon alone") == "psiphon is ready"
+            && Marker("MASQUE → Tor") == "tor is ready" && Marker("Tor alone") == "tor is ready",
+            "Psiphon and Tor exits wait for the core ready line");
+        Check(Marker("MASQUE") is null && Marker("WireGuard") is null && Marker("Psiphon + WARP") is null && Marker("Tor + WARP") is null,
+            "Warp exits, reverse modes included, trust the validated port");
+        Check(Aether.IsTunnelDrop("[2026-12-05T14:38:19.088Z WARN  aether] [-] MASQUE tunnel ended: other: tunnel exited: masque: h2 body: connection aborted; reconnecting")
+            && Aether.IsTunnelDrop("[-] psiphon lost its tunnel; it is reconnecting")
+            && !Aether.IsTunnelDrop("[-] no usable MASQUE gateway found: prober: no clean endpoint found; rescanning shortly"),
+            "A live tunnel drop is recognised, scan retries are not");
         Check(Aether.Presets[4].Name == "Tor alone" && Aether.Presets[7].Name == "Psiphon + WARP", "Saved indexes stable");
         Check(Aether.AutoPresets.Any(p => p.Args.Contains("--h2")), "Auto HTTP/2 fallback");
         var requestedPsiphon = new[] { "MASQUE HTTP/2 → Psiphon", "WireGuard → Psiphon", "WARP-in-WARP → Psiphon", "MASQUE-in-MASQUE → Psiphon" };

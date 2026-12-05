@@ -161,6 +161,9 @@ partial class Form1
         statusBar = new StatusStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, SizingGrip = false };
         statusBar.Items.Add(lblProxyInfo);
         statusBar.Items.Add(new ToolStripStatusLabel($"AetherGui {Aether.AppVersion}") { Spring = true, TextAlign = ContentAlignment.MiddleRight });
+        var lnkGitHub = new ToolStripStatusLabel("GitHub") { IsLink = true, ToolTipText = "Source code on GitHub", AccessibleName = "Source code on GitHub" };
+        lnkGitHub.Click += (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo($"https://github.com/{Aether.GuiRepo}") { UseShellExecute = true });
+        statusBar.Items.Add(lnkGitHub);
         // Tall enough to show the classic chunky blocks.
         prgConnecting = new ProgressBar
         {

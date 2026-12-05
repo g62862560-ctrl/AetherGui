@@ -465,25 +465,40 @@ static class Aether
 
     // Waits for the proxy and, unless disabled, a passing internet test. Gives up once the startup budget is spent
     // and the proxy has been up for ConnectTimeoutMs without passing (tor opens its port long before it can carry traffic).
+    // Without the internet test, isReady (the core's ready line, see ReadyMarker) must also pass.
     public static async Task<(bool Connected, int? DelayMs)> WaitConnectedAsync(
-        Process proc, int startupSecs, CancellationToken ct, bool realDelayTest = DefaultRealDelayTest)
+        Process proc, int startupSecs, CancellationToken ct, bool realDelayTest = DefaultRealDelayTest, Func<bool>? isReady = null)
     {
         var sw = Stopwatch.StartNew();
         long? upAt = null;
         while (!proc.HasExited)
         {
-            if (upAt is null && await PortOpenAsync(ct))
+            if (upAt is null && await PortOpenAsync(ct)) upAt = sw.ElapsedMilliseconds;
+            if (upAt is not null && !realDelayTest)
             {
-                upAt = sw.ElapsedMilliseconds;
-                if (!realDelayTest) return (true, null);
+                if (isReady?.Invoke() ?? true) return (true, null);
             }
-            if (upAt is not null && await PingAsync(ct) is int ms) return (true, ms);
+            else if (upAt is not null && await PingAsync(ct) is int ms) return (true, ms);
             var t = sw.ElapsedMilliseconds;
             if (t > startupSecs * 1000 && (upAt is null || t - upAt > ConnectTimeoutMs)) return (false, null);
             await Task.Delay(500, ct);
         }
         return (false, null);
     }
+
+    // Tor/Psiphon exits listen on the SOCKS port before they can carry traffic, so without the internet test
+    // only the core's own "is ready" line proves them. Warp exits open the port only after end-to-end validation.
+    // Reverse modes exit through warp, so they count as warp.
+    public static string? ReadyMarker(Preset p)
+    {
+        var args = p.Args.Split(' ');
+        if (args.Contains("--psiphon") || args.Contains("--psiphon-only")) return "psiphon is ready";
+        if (args.Contains("--tor") || args.Contains("--tor-only")) return "tor is ready";
+        return null;
+    }
+
+    // The core logs "[-] MASQUE tunnel ended: ...; reconnecting" (and similar) when a live tunnel drops.
+    public static bool IsTunnelDrop(string line) => line.Contains("[-]") && line.Contains("reconnecting");
 
     private static async Task<bool> PortOpenAsync(CancellationToken ct)
     {
