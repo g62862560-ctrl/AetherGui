@@ -751,6 +751,10 @@ class Aether {
   // Tor/Psiphon exits listen on the SOCKS port before they can carry traffic, so without the internet test
   // only the core's own "is ready" line proves them. Warp exits open the port only after end-to-end validation.
   // Reverse modes exit through warp, so they count as warp.
+  // The core logs "[-] MASQUE tunnel ended: ...; reconnecting" (and similar) when a live tunnel drops.
+  static bool isTunnelDrop(String line) =>
+      line.contains('[-]') && line.contains('reconnecting');
+
   static String? readyMarker(Preset p) {
     final args = p.args.split(' ');
     if (args.contains('--psiphon') || args.contains('--psiphon-only')) {

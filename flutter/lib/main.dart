@@ -474,8 +474,10 @@ class _HomePageState extends State<HomePage> {
     var coreFailed = false, portConflict = false;
     final readyMarker = Aether.readyMarker(p);
     var coreReady = readyMarker == null;
+    var dropped = false;
     void coreLog(String line) {
       if (!coreReady && line.contains(readyMarker!)) coreReady = true;
+      if (_statusColor == seaGreen && Aether.isTunnelDrop(line)) dropped = true;
       final progress = Aether.torBootstrapProgress(line);
       if (!ct.isCancelled &&
           mounted &&
@@ -661,7 +663,30 @@ class _HomePageState extends State<HomePage> {
     }
     if (!realDelayTest) {
       _setDelay('not tested');
-      while (!proc.exited) await ct.delay(1000);
+      while (!proc.exited) {
+        await ct.delay(1000);
+        if (!dropped) continue;
+        // The core reconnects on its own, but a Psiphon exit may never print "ready" again,
+        // so only a working light check proves the tunnel is back.
+        _connection.transition(ConnectionPhase.testingConnectivity);
+        _setStatus('Reconnecting: ${p.name}', orange);
+        _step(
+          '${p.name}: tunnel dropped; waiting for the core to reconnect...',
+          orange,
+        );
+        final deadline = DateTime.now().add(const Duration(seconds: 60));
+        var back = false;
+        while (!back && !proc.exited && DateTime.now().isBefore(deadline)) {
+          await ct.delay(5000);
+          back = await Aether.ping(ct) != null;
+        }
+        if (!back) break;
+        dropped = false;
+        _connection.transition(ConnectionPhase.connected);
+        _setStatus('Connected: ${p.name}', seaGreen);
+        if (mounted) setState(() => _error = null);
+        _step('${p.name}: tunnel is back.', seaGreen);
+      }
     } else {
       for (var fails = 0; fails < 2;) {
         _setDelay(ms == null ? 'timeout' : '$ms ms');

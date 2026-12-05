@@ -12,6 +12,30 @@ void main() {
     expect(marker('Tor alone'), 'tor is ready');
   });
 
+  test('a live tunnel drop is recognised, scan retries are not', () {
+    expect(
+      Aether.isTunnelDrop(
+        '[2026-12-05T14:38:19.088Z WARN  aether] [-] MASQUE tunnel ended: other: '
+        'tunnel exited: masque: h2 body: connection aborted; reconnecting',
+      ),
+      isTrue,
+    );
+    expect(
+      Aether.isTunnelDrop('[-] psiphon lost its tunnel; it is reconnecting'),
+      isTrue,
+    );
+    expect(
+      Aether.isTunnelDrop(
+        '[-] no usable MASQUE gateway found: prober: no clean endpoint found; rescanning shortly',
+      ),
+      isFalse,
+    );
+    expect(
+      Aether.isTunnelDrop('[*] retrying last known-good gateway 1.2.3.4:443'),
+      isFalse,
+    );
+  });
+
   test('warp exits, reverse modes included, trust the validated port', () {
     expect(marker('MASQUE'), isNull);
     expect(marker('WireGuard'), isNull);
