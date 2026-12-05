@@ -1262,17 +1262,32 @@ class _HomePageState extends State<HomePage> {
                   ],
                   if (!_vpn) ...[_proxyCard(), const SizedBox(height: 8)],
                   _quickSettings(),
-                  if (_appVersion != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      'Aether $_appVersion',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: _ink(Palette.secondaryText),
-                        fontSize: 12,
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      if (_appVersion != null)
+                        Text(
+                          'Aether $_appVersion',
+                          style: TextStyle(
+                            color: _ink(Palette.secondaryText),
+                            fontSize: 12,
+                          ),
+                        ),
+                      IconButton(
+                        tooltip: 'Source code on GitHub',
+                        onPressed: () => Aether.openUrl(
+                          'https://github.com/${Aether.guiRepo}',
+                        ),
+                        icon: Image.asset(
+                          'assets/github.png',
+                          width: 20,
+                          height: 20,
+                          color: _ink(Palette.secondaryText),
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ],
               ),
             ),

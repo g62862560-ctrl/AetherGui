@@ -16,4 +16,5 @@ flutter:
   uses-material-design: true
   assets:
     - assets/psiphon.png
+    - assets/github.png
     - assets/release_notes.txt
