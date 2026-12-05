@@ -472,7 +472,10 @@ class _HomePageState extends State<HomePage> {
     _route = p.name;
     _setStatus('Connecting: ${p.name}', orange);
     var coreFailed = false, portConflict = false;
+    final readyMarker = Aether.readyMarker(p);
+    var coreReady = readyMarker == null;
     void coreLog(String line) {
+      if (!coreReady && line.contains(readyMarker!)) coreReady = true;
       final progress = Aether.torBootstrapProgress(line);
       if (!ct.isCancelled &&
           mounted &&
@@ -578,6 +581,7 @@ class _HomePageState extends State<HomePage> {
       ct,
       _step,
       realDelayTest,
+      () => coreReady,
     );
     if (portConflict) {
       await _stopAttempt(ct: ct); // says nothing about this preset

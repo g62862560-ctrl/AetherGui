@@ -748,14 +748,30 @@ class Aether {
     }
   }
 
-  // Waits for the proxy and, unless disabled, a passing internet test. Gives up once the startup budget is spent
-  // and the proxy has been up for connectTimeoutMs without passing (tor opens its port long before it can carry traffic).
+  // Tor/Psiphon exits listen on the SOCKS port before they can carry traffic, so without the internet test
+  // only the core's own "is ready" line proves them. Warp exits open the port only after end-to-end validation.
+  // Reverse modes exit through warp, so they count as warp.
+  static String? readyMarker(Preset p) {
+    final args = p.args.split(' ');
+    if (args.contains('--psiphon') || args.contains('--psiphon-only')) {
+      return 'psiphon is ready';
+    }
+    if (args.contains('--tor') || args.contains('--tor-only')) {
+      return 'tor is ready';
+    }
+    return null;
+  }
+
+  // Waits for the proxy and, unless disabled, a passing internet test; with the test disabled, for the core's
+  // ready signal (isReady). Gives up once the startup budget is spent and the proxy has been up for
+  // connectTimeoutMs without passing (tor opens its port long before it can carry traffic).
   static Future<(bool, int?)> waitConnected(
     AetherProcess proc,
     int startupSecs,
     Cancel ct, [
     Log? step,
     bool realDelayTest = defaultRealDelayTest,
+    bool Function()? isReady,
   ]) async {
     final sw = Stopwatch()..start();
     int? upAt;
@@ -768,9 +784,10 @@ class Aether {
               ? 'Local proxy ready, testing internet...'
               : 'Local proxy ready; internet test disabled.',
         );
-        if (!realDelayTest) return (true, null);
       }
-      if (upAt != null) {
+      if (upAt != null && !realDelayTest) {
+        if (isReady?.call() ?? true) return (true, null);
+      } else if (upAt != null) {
         final ms = await ping(ct);
         if (ms != null) return (true, ms);
       }
