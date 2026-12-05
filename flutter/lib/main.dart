@@ -495,6 +495,9 @@ class _HomePageState extends State<HomePage> {
     _connection.transition(ConnectionPhase.preparing);
     // Let an old aether process release its ports before starting a new one.
     Aether.killStale();
+    final helpers = await Aether.stopHelpers();
+    if (helpers > 0)
+      _log('Lifecycle: stopped $helpers leftover Psiphon/Tor helper(s).');
     var portsFree = false;
     for (var i = 0; i < 25; i++) {
       ct.check();
@@ -755,6 +758,11 @@ class _HomePageState extends State<HomePage> {
     _log('Lifecycle: stopping core pid=${proc.p.pid}.');
     await proc.stop();
     if (identical(_process, proc)) _process = null;
+    final helpers = await Aether.stopHelpers();
+    if (helpers > 0)
+      _log(
+        'Lifecycle: stopped $helpers Psiphon/Tor helper(s) left by the core.',
+      );
     _log('Lifecycle: core pid=${proc.p.pid} exited; resources released.');
   }
 

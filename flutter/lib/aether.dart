@@ -613,6 +613,46 @@ class Aether {
     }
   }
 
+  // True for a bundled Psiphon/Tor-transport process, from its raw /proc/<pid>/cmdline (NUL-separated argv).
+  static bool isHelperCmdline(String cmdline) {
+    final argv0 = cmdline.split('\x00').first;
+    return argv0 == psiphon || argv0 == lyrebird;
+  }
+
+  // aether's Psiphon/lyrebird children outlive a core that crashed or was SIGKILLed. A leftover Psiphon keeps its
+  // single-owner datastore, so the next Psiphon route fails until the app process dies. Call only while no core
+  // of ours runs. SIGTERM, wait, then SIGKILL. Returns how many helpers were found.
+  static Future<int> stopHelpers({
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    final pids = <int>[];
+    try {
+      for (final e in Directory('/proc').listSync(followLinks: false)) {
+        final pid = int.tryParse(e.path.split('/').last);
+        if (pid == null) continue;
+        try {
+          if (isHelperCmdline(File('/proc/$pid/cmdline').readAsStringSync())) {
+            pids.add(pid);
+          }
+        } catch (_) {} // exited meanwhile, or not ours
+      }
+    } catch (_) {
+      return 0;
+    }
+    bool alive(int pid) => Directory('/proc/$pid').existsSync();
+    for (final pid in pids) {
+      Process.killPid(pid, ProcessSignal.sigterm);
+    }
+    final sw = Stopwatch()..start();
+    while (pids.any(alive) && sw.elapsed < timeout) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    for (final pid in pids.where(alive)) {
+      Process.killPid(pid, ProcessSignal.sigkill);
+    }
+    return pids.length;
+  }
+
   static Future<bool> portFree(int port) async {
     try {
       await (await ServerSocket.bind('127.0.0.1', port)).close();
