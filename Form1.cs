@@ -27,6 +27,8 @@ public partial class Form1 : Form
         using var startupSettings = Registry.CurrentUser.OpenSubKey(SettingsKey);
         var lastSeenVersion = startupSettings?.GetValue("LastSeenAppVersion") as string;
         var hadSettings = startupSettings?.GetValue("OrderVersion") is int;
+        var updateChecksVersion = startupSettings?.GetValue("UpdateChecksVersion") as string;
+        var updateChecks = startupSettings?.GetValue("UpdateChecks") as int? ?? 0;
         InitializeComponent();
         chkRealDelayTest.Checked = Aether.RealDelayTest;
         chkRealDelayTest.CheckedChanged += (_, _) => Aether.RealDelayTest = chkRealDelayTest.Checked;
@@ -114,7 +116,13 @@ public partial class Form1 : Form
             if (IsDisposed || Disposing) return;
             if (Aether.ParseVersion(lastSeenVersion) is not { } previous || current > previous)
                 SaveSetting("LastSeenAppVersion", current.ToString());
-            _ = CheckUpdatesAsync(interactive: false);
+            var (checkUpdates, checks) = Aether.StartupUpdateCheck(current.ToString(), updateChecksVersion, updateChecks);
+            if (checkUpdates)
+            {
+                SaveSetting("UpdateChecksVersion", current.ToString());
+                SaveSetting("UpdateChecks", checks);
+                _ = CheckUpdatesAsync(interactive: false);
+            }
             // Restarted as admin for TUN: resume the connection the user had running.
             if (TunMode.ElevatedForTun)
             {

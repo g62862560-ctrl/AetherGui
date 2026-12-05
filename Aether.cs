@@ -295,6 +295,15 @@ static class Aether
     }
 
     // "v2.4.0", "aether 2.4.0" or "1.0.0.0" -> 2.4.0; always three parts so 1.0.0 equals 1.0.0.0.
+    public const int MaxStartupUpdateChecks = 2;
+
+    // Startup update checks run on the first two launches of each app version; a new version starts the count again.
+    public static (bool Check, int Count) StartupUpdateCheck(string current, string? savedVersion, int savedCount)
+    {
+        var count = savedVersion == current ? savedCount : 0;
+        return count < MaxStartupUpdateChecks ? (true, count + 1) : (false, count);
+    }
+
     public static Version? ParseVersion(string? text) =>
         Version.TryParse(text?.Trim().Split(' ').Last().TrimStart('v'), out var v) ? new Version(v.Major, v.Minor, Math.Max(v.Build, 0)) : null;
 

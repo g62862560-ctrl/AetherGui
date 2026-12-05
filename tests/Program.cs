@@ -282,6 +282,11 @@ static class Checks
         // release.sh ships the aether.exe beside the GUI, so it must be the pinned core (absent in CI: *.exe is ignored).
         var bundledCore = Aether.InstalledCoreVersionAsync(CancellationToken.None).GetAwaiter().GetResult();
         if (bundledCore is not null) Check(bundledCore == Aether.PinnedCoreVersion, "Bundled aether.exe is the pinned version");
+        Check(Aether.StartupUpdateCheck("1.0.31", null, 0) == (true, 1)
+            && Aether.StartupUpdateCheck("1.0.31", "1.0.31", 1) == (true, 2)
+            && Aether.StartupUpdateCheck("1.0.31", "1.0.31", 2) == (false, 2)
+            && Aether.StartupUpdateCheck("1.0.32", "1.0.31", 2) == (true, 1),
+            "Startup update check runs twice per app version, then again after an update");
         string? Marker(string name) => Aether.ReadyMarker(Aether.Presets.First(x => x.Name == name));
         Check(Marker("MASQUE HTTP/2 → Psiphon") == "psiphon is ready" && Marker("Psiphon alone") == "psiphon is ready"
             && Marker("MASQUE → Tor") == "tor is ready" && Marker("Tor alone") == "tor is ready",
