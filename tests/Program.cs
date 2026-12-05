@@ -277,6 +277,11 @@ static class Checks
         Check(new Aether.Updates(new Version(2, 3, 0), new Version(2, 4, 0), null, null).CoreNewer
             && !new Aether.Updates(new Version(2, 4, 0), new Version(2, 4, 0), Aether.AppVersion, null).CoreNewer
             && !new Aether.Updates(null, null, Aether.AppVersion, null).GuiNewer, "Only a newer release counts as an update");
+        Check(Aether.PinnedCoreUrl.Contains($"/download/v{Aether.PinnedCoreVersion}/") && !Aether.PinnedCoreUrl.Contains("latest")
+            && Aether.PinnedCoreSha256.Length == 64 && Aether.PinnedCoreSha256.All(Uri.IsHexDigit), "Core download is pinned");
+        // release.sh ships the aether.exe beside the GUI, so it must be the pinned core (absent in CI: *.exe is ignored).
+        var bundledCore = Aether.InstalledCoreVersionAsync(CancellationToken.None).GetAwaiter().GetResult();
+        if (bundledCore is not null) Check(bundledCore == Aether.PinnedCoreVersion, "Bundled aether.exe is the pinned version");
         Check(Aether.Presets[4].Name == "Tor alone" && Aether.Presets[7].Name == "Psiphon + WARP", "Saved indexes stable");
         Check(Aether.AutoPresets.Any(p => p.Args.Contains("--h2")), "Auto HTTP/2 fallback");
         var requestedPsiphon = new[] { "MASQUE HTTP/2 → Psiphon", "WireGuard → Psiphon", "WARP-in-WARP → Psiphon", "MASQUE-in-MASQUE → Psiphon" };

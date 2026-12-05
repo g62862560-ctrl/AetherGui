@@ -272,7 +272,11 @@ static class Aether
     { Timeout = TimeSpan.FromSeconds(3) };
 
     public const string GuiRepo = "g62862560-ctrl/AetherGui";
-    private const string CoreRepo = "CluvexStudio/Aether";
+    // Reviewed core release, never /latest/. Keep in step with flutter/fetch_aether.sh: update version and checksum together.
+    public static readonly Version PinnedCoreVersion = new(2, 4, 0);
+    internal const string PinnedCoreSha256 = "21b1444628d37121e873878e2eddd7932215418af1a2a12470caee5809026f1a";
+    internal static string PinnedCoreUrl =>
+        $"https://github.com/CluvexStudio/Aether/releases/download/v{PinnedCoreVersion}/aether-windows-x86_64.zip";
 
     private static HttpClient GitHub(TimeSpan timeout)
     {
@@ -309,21 +313,20 @@ static class Aether
         public bool GuiNewer => LatestGui is not null && LatestGui > AppVersion;
     }
 
+    // The core "update" is the pinned version; newer upstream cores arrive only with a reviewed GUI release.
     public static async Task<Updates> CheckUpdatesAsync(CancellationToken ct)
     {
         using var http = GitHub(TimeSpan.FromSeconds(15));
-        using var core = await LatestReleaseAsync(http, CoreRepo, ct);
         using var gui = await LatestReleaseAsync(http, GuiRepo, ct);
-        return new Updates(await InstalledCoreVersionAsync(ct),
-            ParseVersion(core?.RootElement.GetProperty("tag_name").GetString()),
+        return new Updates(await InstalledCoreVersionAsync(ct), PinnedCoreVersion,
             ParseVersion(gui?.RootElement.GetProperty("tag_name").GetString()),
             gui?.RootElement.GetProperty("html_url").GetString());
     }
 
     public static Task<bool> EnsureInstalledAsync(Action<string> log, CancellationToken ct) =>
-        File.Exists(Exe) ? Task.FromResult(true) : InstallCoreAsync("aether.exe not found, downloading the latest release from GitHub...", log, ct);
+        File.Exists(Exe) ? Task.FromResult(true) : InstallCoreAsync($"aether.exe not found, downloading Aether v{PinnedCoreVersion} from GitHub...", log, ct);
 
-    // Downloads the latest Windows release from GitHub and verifies its SHA-256; also used to update in place.
+    // Downloads the pinned Windows release and verifies it against the checksum compiled into this exe; also used to update in place.
     // The whole archive is kept: pt/ holds the tor bridge transports and psiphon, which aether looks for beside itself.
     public static async Task<bool> InstallCoreAsync(string reason, Action<string> log, CancellationToken ct)
     {
@@ -331,22 +334,13 @@ static class Aether
         {
             log(reason);
             using var http = GitHub(TimeSpan.FromMinutes(5));
-            using var release = await LatestReleaseAsync(http, CoreRepo, ct) ?? throw new Exception("no release published");
-            string? Asset(string name) => release.RootElement.GetProperty("assets").EnumerateArray()
-                .FirstOrDefault(a => a.GetProperty("name").GetString() == name)
-                .TryGetProperty("browser_download_url", out var u) ? u.GetString() : null;
-
-            var zipUrl = Asset("aether-windows-x86_64.zip") ?? throw new Exception("no Windows asset in the latest release");
-            var shaUrl = Asset("aether-windows-x86_64.zip.sha256")
-                ?? throw new InvalidDataException("required SHA-256 checksum asset is missing; download refused");
-            var checksum = await http.GetStringAsync(shaUrl, ct);
-            var zip = await http.GetByteArrayAsync(zipUrl, ct);
-            VerifyCoreChecksum(zip, checksum);
+            var zip = await http.GetByteArrayAsync(PinnedCoreUrl, ct);
+            VerifyCoreChecksum(zip, PinnedCoreSha256);
             ct.ThrowIfCancellationRequested();
             using var archive = new ZipArchive(new MemoryStream(zip));
             if (archive.GetEntry("aether.exe") is null) throw new Exception("aether.exe not in the archive");
             archive.ExtractToDirectory(Dir, true);
-            log($"Downloaded {release.RootElement.GetProperty("tag_name").GetString()}.");
+            log($"Downloaded Aether v{PinnedCoreVersion}.");
             return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
