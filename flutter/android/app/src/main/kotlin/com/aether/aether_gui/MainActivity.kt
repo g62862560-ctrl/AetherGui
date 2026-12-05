@@ -10,9 +10,11 @@ import android.net.VpnService
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : FlutterActivity() {
     private var pendingConsent: Pair<Int, MethodChannel.Result>? = null
@@ -119,9 +121,31 @@ class MainActivity : FlutterActivity() {
         pendingConsent = null
         completePendingStart(false, "Flutter engine closed")
         completePendingStop(false, "Flutter engine closed")
+        // The core and its connection loop die with this engine; a TUN left behind would
+        // route every app into a closed SOCKS port and cut the phone's internet.
+        if (AetherVpn.isTunnelOwned() &&
+            !dispatchService(Intent(this, AetherVpn::class.java).setAction(AetherVpn.STOP))) {
+            Log.e("MainActivity", "could not stop the VPN left by a closed Flutter engine")
+        }
+        stopOrphanedCore()
         channel?.setMethodCallHandler(null)
         channel = null
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    // Dart's dispose does not run when the engine is destroyed, so the core it started would keep running
+    // unowned. Same rules as Dart's killStale: only a PID whose cmdline is libaether; SIGTERM, then SIGKILL.
+    // Psiphon exits with a gracefully stopped core; one orphaned by SIGKILL is stopped at the next connect.
+    private fun stopOrphanedCore() {
+        val pid = try { File(filesDir, "core.pid").readText().trim().toInt() } catch (_: Exception) { return }
+        fun ours() = try { File("/proc/$pid/cmdline").readText().contains("libaether") } catch (_: Exception) { false }
+        if (!ours()) return
+        Log.i("MainActivity", "stopping core $pid left by a closed Flutter engine")
+        android.os.Process.sendSignal(pid, 15)
+        Thread {
+            repeat(20) { if (!ours()) return@Thread; Thread.sleep(100) }
+            if (ours()) android.os.Process.sendSignal(pid, 9)
+        }.start()
     }
 
     // Opens a system screen; false when this device has no such screen (the caller falls back).

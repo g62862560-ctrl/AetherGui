@@ -210,9 +210,15 @@ class _HomePageState extends State<HomePage> {
     _socksPortText.text = '${Aether.socksPort}';
     _testUrlText.text = Aether.testUrl;
     _trySecondsText.text = '$_trySeconds';
-    // A stale core implies its VPN may still own native state. The next serialized
-    // connection performs acknowledged teardown before starting a replacement.
+    // A stale core implies its VPN may still own native state. Without a session here that
+    // TUN only black-holes the phone's traffic, so tear it down now rather than at the next connect.
     Aether.killStale();
+    _connection.serialize(() async {
+      if (_ct != null || !await Aether.vpnActive()) return;
+      _log('Lifecycle: stopping a VPN left without a core.');
+      if (!await Aether.vpnStop())
+        _logError('Could not stop the VPN left without a core.');
+    });
     _saveSettings(); // persist the one-time Auto-order migration and defaults
     _checkStartupUpdates(hadSettings);
     if (_autoConnect) {
