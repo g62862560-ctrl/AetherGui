@@ -1,3 +1,5 @@
+// Flutter 3.50 moved Material to package:material_ui; migrate before it is removed here.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import 'aether.dart';

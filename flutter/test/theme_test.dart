@@ -3,6 +3,8 @@ import 'dart:ui' show Tristate;
 
 import 'package:aether_gui/aether.dart';
 import 'package:aether_gui/main.dart';
+// Flutter 3.50 moved Material to package:material_ui; migrate before it is removed here.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
