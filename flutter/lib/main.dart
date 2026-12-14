@@ -126,6 +126,8 @@ class _HomePageState extends State<HomePage> {
       _trySecondsText = TextEditingController();
   // preset index -> ms its last connect took, -1 = failed; orders Auto
   var _connectMs = <int, int>{};
+  var _droppedPreset =
+      -1; // its last session dropped, so its next attempt scans fresh
   // Auto's order as preset indexes, kept current after each connect and editable; empty = speed ranking
   var _order = <int>[];
   // Display order of every protocol in the main list, editable by dragging.
@@ -526,12 +528,17 @@ class _HomePageState extends State<HomePage> {
 
     ct.check();
     _connection.transition(ConnectionPhase.startingCore);
+    // Remembered gateways just failed or dropped here: scan for a new one instead of retrying them.
+    final presetIndex = Aether.presets.indexOf(p);
+    final freshScan =
+        _droppedPreset == presetIndex || (_connectMs[presetIndex] ?? 0) < 0;
     final proc = _process = await Aether.start(
       p,
       coreLog,
       _coreOptions,
       _scan,
       _onExit,
+      freshScan,
     );
     ct.check();
     if (proc == null) {
@@ -627,6 +634,7 @@ class _HomePageState extends State<HomePage> {
       return;
     }
 
+    _droppedPreset = -1;
     _connection.transition(ConnectionPhase.connected);
     _setStatus('Connected: ${p.name}', seaGreen);
     if (mounted) setState(() => _error = null);
@@ -696,6 +704,7 @@ class _HomePageState extends State<HomePage> {
         fails = ms == null ? fails + 1 : 0;
       }
     }
+    _droppedPreset = presetIndex;
     _logError('${p.name}: connection lost, resetting VPN before switching.');
     _exitInfo = null;
     _addStep('${p.name}: connection lost; resetting VPN.', red);

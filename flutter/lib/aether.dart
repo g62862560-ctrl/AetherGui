@@ -707,12 +707,30 @@ class Aether {
     ];
   }
 
+  static Map<String, String> coreEnvironment(String scan, bool freshScan) => {
+    'AETHER_SCAN': scan,
+    'AETHER_IP': 'v4', // the core accepts v4, v6 or both
+    // The core tries every remembered gateway (5s each) before scanning, so dead ones can use up the whole try time.
+    'AETHER_QUICK_RECONNECT': freshScan ? '0' : '1',
+  };
+
+  // Psiphon is a Go program: Android gives it no system resolver, so it would ask 127.0.0.1:53 and be refused.
+  static const psiphonConfig =
+      '{"DNSResolverAlternateServers":["1.1.1.1","8.8.8.8","9.9.9.9","1.0.0.1","8.8.4.4"]}';
+
+  static String _writePsiphonConfig() {
+    final file = File('$dir/psiphon-config.json')
+      ..writeAsStringSync(psiphonConfig);
+    return file.path;
+  }
+
   static Future<AetherProcess?> start(
     Preset p,
     Log log, [
     CoreOptions options = const CoreOptions(),
     String scan = 'turbo',
     ExitSink? onExit,
+    bool freshScan = false,
   ]) async {
     try {
       final proc = await Process.start(
@@ -721,9 +739,9 @@ class Aether {
         workingDirectory: dir,
         environment: {
           'HOME': dir,
-          'AETHER_SCAN': scan,
-          'AETHER_IP': 'v4', // the core accepts v4, v6 or both
-          'AETHER_QUICK_RECONNECT': '1',
+          ...coreEnvironment(scan, freshScan),
+          if (p.args.contains('--psiphon'))
+            'AETHER_PSIPHON_CONFIG': _writePsiphonConfig(),
           ...options.environment,
         },
       );

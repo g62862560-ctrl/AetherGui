@@ -49,7 +49,7 @@
 
 ## Native dependency policy
 
-- Aether is pinned to `v2.4.0`; hev-socks5-tunnel is pinned to `2.17.1`.
+- Aether is pinned to `v2.5.0`; hev-socks5-tunnel is pinned to `2.17.1`.
 - Never replace versioned native downloads with `/latest/` URLs.
 - When updating Aether, review upstream release notes and update the version plus all pinned SHA-256 checksums together. Aether, Lyrebird, and Psiphon must come from the same upstream archive/version.
 

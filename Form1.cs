@@ -14,6 +14,7 @@ public partial class Form1 : Form
     private Process? _process;
     private Task? _mixedProxy;
     private bool _connected;
+    private int _droppedPreset = -1; // its last session dropped, so its next attempt scans fresh
     private bool _tunPrompting;
     private CoreOptions _coreOptions = new();
     private int[] _protocolIndexes = [-1, .. Aether.MenuPresetIndexes];
@@ -266,12 +267,15 @@ public partial class Form1 : Form
         }
         var readyMarker = Aether.ReadyMarker(p);
         bool coreReady = readyMarker is null, dropped = false;
+        // Remembered gateways just failed or dropped here: scan for a new one instead of retrying them.
+        var presetIndex = Array.IndexOf(Aether.Presets, p);
+        var freshScan = _droppedPreset == presetIndex || _connectMs.GetValueOrDefault(presetIndex) < 0;
         var proc = _process = Aether.Start(p, line =>
         {
             if (!coreReady && line.Contains(readyMarker!)) coreReady = true;
             if (_connected && Aether.IsTunnelDrop(line)) dropped = true;
             Log(line);
-        }, _coreOptions, scan);
+        }, _coreOptions, scan, freshScan);
         if (proc is null) return;
 
         var took = Stopwatch.StartNew();
@@ -302,6 +306,7 @@ public partial class Form1 : Form
         if (chkTun.Checked) await StartTunAsync(ct);
         ct.ThrowIfCancellationRequested();
         _connected = true;
+        _droppedPreset = -1;
         SetStatus($"Connected: {p.Name}", Palette.Connected);
         var (verdict, verdictColor) = CoreSettingsForm.Verdict(_stats[index]);
         var st = _stats[index];
@@ -354,6 +359,7 @@ public partial class Form1 : Form
                 fails = ms is null ? fails + 1 : 0;
             }
         }
+        _droppedPreset = presetIndex;
         Log($"{p.Name}: connection lost, switching.");
         KillProcess();
     }

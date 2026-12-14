@@ -194,6 +194,9 @@ static class Checks
         }
         Check(Aether.CreateStartInfo(Aether.Presets[0], new CoreOptions(), "balanced").Environment["AETHER_SCAN"] == "balanced", "Chosen scan mode reaches the core");
         Check(Aether.CreateStartInfo(Aether.Presets[0], new CoreOptions()).Environment["AETHER_SCAN"] == "turbo", "Fast scan is the default");
+        Check(Aether.CreateStartInfo(Aether.Presets[0], new CoreOptions()).Environment["AETHER_QUICK_RECONNECT"] == "1"
+            && Aether.CreateStartInfo(Aether.Presets[0], new CoreOptions(), freshScan: true).Environment["AETHER_QUICK_RECONNECT"] == "0",
+            "A fresh scan skips the remembered gateways");
         {
             int Index(string name) => Array.FindIndex(Aether.Presets, p => p.Name == name);
             Check(Enumerable.Range(0, 20).All(_ => Aether.AutoOrder(new Dictionary<int, int>())[0].Name == "MASQUE HTTP/2 → Psiphon"),

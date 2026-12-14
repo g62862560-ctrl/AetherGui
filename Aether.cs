@@ -273,8 +273,8 @@ static class Aether
 
     public const string GuiRepo = "g62862560-ctrl/AetherGui";
     // Reviewed core release, never /latest/. Keep in step with flutter/fetch_aether.sh: update version and checksum together.
-    public static readonly Version PinnedCoreVersion = new(2, 4, 0);
-    internal const string PinnedCoreSha256 = "21b1444628d37121e873878e2eddd7932215418af1a2a12470caee5809026f1a";
+    public static readonly Version PinnedCoreVersion = new(2, 5, 0);
+    internal const string PinnedCoreSha256 = "5e1200abf0c4ad0ed26677d4af8622b08aa4adb8005abd9bd28ed1e03102ed0e";
     internal static string PinnedCoreUrl =>
         $"https://github.com/CluvexStudio/Aether/releases/download/v{PinnedCoreVersion}/aether-windows-x86_64.zip";
 
@@ -369,7 +369,7 @@ static class Aether
             throw new InvalidDataException("SHA-256 mismatch, download discarded");
     }
 
-    public static ProcessStartInfo CreateStartInfo(Preset p, CoreOptions options, string scan = "turbo")
+    public static ProcessStartInfo CreateStartInfo(Preset p, CoreOptions options, string scan = "turbo", bool freshScan = false)
     {
         var args = p.Args.Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .Where(a => a is not ("--turbo" or "-4" or "--quick-reconnect")).ToList();
@@ -394,17 +394,18 @@ static class Aether
         foreach (var arg in args) info.ArgumentList.Add(arg);
         info.Environment["AETHER_SCAN"] = scan;
         info.Environment["AETHER_IP"] = "v4"; // the core accepts v4, v6 or both
-        info.Environment["AETHER_QUICK_RECONNECT"] = "1";
+        // The core tries every remembered gateway (5s each) before scanning, so dead ones can use up the whole try time.
+        info.Environment["AETHER_QUICK_RECONNECT"] = freshScan ? "0" : "1";
         foreach (var (key, value) in options.EnvironmentVariables) info.Environment[key] = value;
         return info;
     }
 
     // Both listeners use the selected exit, including forward Tor/Psiphon modes.
-    public static Process? Start(Preset p, Action<string> log, CoreOptions options, string scan = "turbo")
+    public static Process? Start(Preset p, Action<string> log, CoreOptions options, string scan = "turbo", bool freshScan = false)
     {
         try
         {
-            var proc = new Process { StartInfo = CreateStartInfo(p, options, scan) };
+            var proc = new Process { StartInfo = CreateStartInfo(p, options, scan, freshScan) };
             try { proc.Start(); }
             catch { proc.Dispose(); throw; }
             _ = PumpOutputAsync(proc.StandardOutput, log);

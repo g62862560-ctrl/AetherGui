@@ -21,7 +21,7 @@ android {
         applicationId = "com.aether.aether_gui"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = 29 // aether 2.4.0 needs Android 10+
+        minSdk = 29 // aether 2.5.0 needs Android 10+
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName

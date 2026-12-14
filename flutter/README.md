@@ -4,7 +4,7 @@ Flutter Android client for [Aether](https://github.com/CluvexStudio/Aether): con
 
 Build: run `fetch_aether.sh` (downloads the pinned Aether release and builds hev-socks5-tunnel with the NDK), then `build-debug.bat` for the existing arm64-only debug APK. `build-release-arm64.bat` is the checked ARM64 release convenience: it restores the lockfile, analyzes, tests, builds, and reports the APK's ABI, SHA-256 and signing certificate when Android `apksigner` is available. The release workflow continues to produce split arm64-v8a, armeabi-v7a and x86_64 APKs.
 
-`fetch_aether.sh` is reproducible: Aether is pinned to **v2.4.0**, each Android archive is checked against a checksum committed in the script, and hev-socks5-tunnel is pinned to **2.17.1**. Do not replace the version with a `latest` URL; update the version and all checksums together after reviewing upstream notes. It also emits native dependency metadata beside the fetched libraries.
+`fetch_aether.sh` is reproducible: Aether is pinned to **v2.5.0**, each Android archive is checked against a checksum committed in the script, and hev-socks5-tunnel is pinned to **2.17.1**. Do not replace the version with a `latest` URL; update the version and all checksums together after reviewing upstream notes. It also emits native dependency metadata beside the fetched libraries.
 
 ## Verification and dependency inventory
 
@@ -12,9 +12,9 @@ Run `flutter pub get --enforce-lockfile`, `flutter analyze`, and `flutter test` 
 
 The committed `pubspec.lock` is the authoritative Dart dependency/version and hosted-package checksum record. Flutter's generated `NOTICES.Z` in the APK is the runtime license/About metadata provided by the existing toolchain. Native license notices remain upstream inside the pinned Aether archives; they should be reviewed whenever the pin changes.
 
-## Core v2.4.0 update
+## Core v2.5.0 update
 
-The Android binaries come from the official v2.4.0 release for arm64-v8a,
+The Android binaries come from the official v2.5.0 release for arm64-v8a,
 armeabi-v7a and x86_64. Aether, Lyrebird and Psiphon are updated together;
 the hev-socks5-tunnel pin is unchanged.
 

@@ -3,11 +3,11 @@
 # Updating AETHER_VERSION requires reviewing upstream release notes and all three checksums here.
 set -euo pipefail
 cd "$(dirname "$0")"
-readonly AETHER_VERSION=2.4.0
+readonly AETHER_VERSION=2.5.0
 readonly base="https://github.com/CluvexStudio/Aether/releases/download/v$AETHER_VERSION"
-readonly checksums='02f1a1d673cf2f3e5592c90ce7ef4d6f03e218d41a333bdd175e0da92ce2073c  aether-android-arm64.tar.gz
-13a170d175eab5a64d69c6fa3c174430754f01171d616a00eba0b3598315da1d  aether-android-armv7.tar.gz
-b8d18baf6b1efe120d04109f819d08ca822c1fafeb3d61297b0e035cf095ae07  aether-android-x86_64.tar.gz'
+readonly checksums='24e5ada7cab528da4c876c6686c3b67f3500a70e4a146139f18a620800c12c5f  aether-android-arm64.tar.gz
+15b30531c8357da2181f693cd4d5cc99f17db03b1b8c0f1f3493b41e73ea4581  aether-android-armv7.tar.gz
+5e821701ff77fb083f36101e3a7ed8417a38c407e204e5ff4b270c08221652df  aether-android-x86_64.tar.gz'
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 for pair in arm64:arm64-v8a armv7:armeabi-v7a x86_64:x86_64; do

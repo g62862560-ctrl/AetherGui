@@ -12,6 +12,17 @@ void main() {
     expect(marker('Tor alone'), 'tor is ready');
   });
 
+  test('a fresh scan skips the remembered gateways', () {
+    expect(
+      Aether.coreEnvironment('turbo', false)['AETHER_QUICK_RECONNECT'],
+      '1',
+    );
+    expect(
+      Aether.coreEnvironment('turbo', true)['AETHER_QUICK_RECONNECT'],
+      '0',
+    );
+  });
+
   test('a live tunnel drop is recognised, scan retries are not', () {
     expect(
       Aether.isTunnelDrop(
