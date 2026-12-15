@@ -39,6 +39,17 @@ static class AppearanceChecks
             theme.Checked = false;
             check(form.BackColor == SystemColors.Control && log.BackColor == SystemColors.Window
                 && log.Text == logText && settings.GetValue("Theme") is 0, "The toggle restores Windows light without clearing activity");
+
+            using var toggle = new ToggleSwitch("Paint check")
+            {
+                Size = new Size(180, 22),
+                BackColor = Color.FromArgb(31, 47, 63)
+            };
+            using var bitmap = new Bitmap(toggle.Width, toggle.Height);
+            using (var graphics = Graphics.FromImage(bitmap)) graphics.Clear(Color.Magenta);
+            toggle.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+            check(bitmap.GetPixel(0, 0).ToArgb() == toggle.BackColor.ToArgb(),
+                "Toggle repaint clears pixels exposed by scrolling");
         }
         finally
         {

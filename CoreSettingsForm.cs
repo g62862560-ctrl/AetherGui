@@ -231,28 +231,33 @@ sealed class CoreSettingsForm : Form
     };
 
     // Name, then the verdict (the answer) in color, then the numbers behind it.
+    private Color Readable(Color color) => SystemInformation.HighContrast ? SystemColors.WindowText :
+        BackColor != Palette.DarkBackground ? color :
+        color == Palette.Connected ? Palette.DarkConnected : color == Palette.Disconnected ? Palette.DarkDisconnected : Palette.DarkMutedText;
+
     internal void DrawOrderItem(DrawItemEventArgs e)
     {
         e.DrawBackground();
         if (e.Index < 0) return;
         var preset = (Preset)_order.Items[e.Index];
         var st = _stats.GetValueOrDefault(Array.IndexOf(Aether.Presets, preset)) ?? new ProtocolStat();
-        var state = _order.GetItemChecked(e.Index) ? System.Windows.Forms.VisualStyles.CheckBoxState.CheckedNormal : System.Windows.Forms.VisualStyles.CheckBoxState.UncheckedNormal;
-        var glyph = CheckBoxRenderer.GetGlyphSize(e.Graphics, state);
-        CheckBoxRenderer.DrawCheckBox(e.Graphics, new Point(e.Bounds.X + 2, e.Bounds.Y + (e.Bounds.Height - glyph.Height) / 2), state);
+        bool on = _order.GetItemChecked(e.Index);
+        int height = Math.Min(LogicalToDeviceUnits(18), e.Bounds.Height - 2);
+        ToggleSwitch.DrawTrack(e.Graphics, e.Bounds, height, on, true, on ? 1 : 0);
+        int right = e.Bounds.Right - 2 * height - 6;
         var selected = (e.State & DrawItemState.Selected) != 0;
         var (verdict, color) = Verdict(st);
         const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
-        int x = e.Bounds.X + glyph.Width + 8, nameWidth = Math.Max(140, e.Bounds.Width * 2 / 5), verdictWidth = TextRenderer.MeasureText("Works for you  ", e.Font).Width; // the longest verdict
+        int x = e.Bounds.X + 4, nameWidth = Math.Max(140, e.Bounds.Width * 2 / 5), verdictWidth = TextRenderer.MeasureText("Works for you  ", e.Font).Width; // the longest verdict
         TextRenderer.DrawText(e.Graphics, preset.Label, e.Font, new Rectangle(x, e.Bounds.Y, nameWidth, e.Bounds.Height), e.ForeColor, flags);
-        TextRenderer.DrawText(e.Graphics, verdict, e.Font, new Rectangle(x + nameWidth, e.Bounds.Y, verdictWidth, e.Bounds.Height), selected ? e.ForeColor : color, flags);
+        TextRenderer.DrawText(e.Graphics, verdict, e.Font, new Rectangle(x + nameWidth, e.Bounds.Y, verdictWidth, e.Bounds.Height), selected ? e.ForeColor : Readable(color), flags);
         // Numbers are drawn piece by piece so each gets its own color (the selection color overrides them for contrast).
         var px = x + nameWidth + verdictWidth;
         foreach (var (text, partColor) in StatParts(st).SelectMany((p, i) => i == 0 ? new[] { p } : new[] { (" · ", Palette.MutedText), p }))
         {
             var width = TextRenderer.MeasureText(e.Graphics, text, e.Font, new Size(int.MaxValue, e.Bounds.Height), TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width;
-            if (px + width > e.Bounds.Right) break;
-            TextRenderer.DrawText(e.Graphics, text, e.Font, new Rectangle(px, e.Bounds.Y, width, e.Bounds.Height), selected ? e.ForeColor : partColor, flags | TextFormatFlags.NoPadding);
+            if (px + width > right) break;
+            TextRenderer.DrawText(e.Graphics, text, e.Font, new Rectangle(px, e.Bounds.Y, width, e.Bounds.Height), selected ? e.ForeColor : Readable(partColor), flags | TextFormatFlags.NoPadding);
             px += width;
         }
         e.DrawFocusRectangle();

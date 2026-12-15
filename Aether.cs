@@ -12,6 +12,10 @@ namespace AetherGui;
 // How one protocol has done on this device: connects that worked, tries that failed, speed and recency (LastOk: epoch seconds, 0 = never).
 record ProtocolStat(int Ok = 0, int Fail = 0, long TotalMs = 0, long LastOk = 0)
 {
+    public ProtocolStat After(bool connected, long ms) => connected
+        ? this with { Ok = Ok + 1, TotalMs = TotalMs + ms, LastOk = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }
+        : this with { Fail = Fail + 1 };
+
     public int Tries => Ok + Fail;
     public long AvgMs => Ok == 0 ? 0 : TotalMs / Ok;
     public string Summary => Tries == 0 ? "" : $"{Ok} ok · {Fail} failed · {Ok * 100 / Tries}% success" + (Ok > 0 ? $" · avg {AvgMs / 1000.0:0.0}s" : "");

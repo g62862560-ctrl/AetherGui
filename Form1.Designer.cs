@@ -11,7 +11,7 @@ static class Palette
     internal static readonly Color DarkLogBackground = ColorTranslator.FromHtml("#292B30");
     internal static readonly Color DarkText = ColorTranslator.FromHtml("#F4F4F5");
     internal static readonly Color DarkMutedText = ColorTranslator.FromHtml("#B8BAC2");
-    internal static readonly Color DarkAccent = ColorTranslator.FromHtml("#D8B4FE");
+    internal static readonly Color DarkAccent = ColorTranslator.FromHtml("#70BFFF");
     internal static readonly Color DarkConnected = ColorTranslator.FromHtml("#86EFAC");
     internal static readonly Color DarkConnecting = ColorTranslator.FromHtml("#FCD34D");
     internal static readonly Color DarkDisconnected = ColorTranslator.FromHtml("#FCA5A5");
@@ -19,11 +19,11 @@ static class Palette
     // The light palette also supplies semantic colors before the home window applies its appearance.
     public static Color Background => SystemColors.Control;
     public static Color LogBackground => SystemColors.Window;
-    public static Color MutedText { get; } = ColorTranslator.FromHtml("#404040");
-    public static Color Accent { get; } = ColorTranslator.FromHtml("#000080");
+    public static Color MutedText { get; } = ColorTranslator.FromHtml("#777777");
+    public static Color Accent { get; } = ColorTranslator.FromHtml("#0078D4");
     public static Color Connected { get; } = ColorTranslator.FromHtml("#008000");
-    public static Color Connecting { get; } = ColorTranslator.FromHtml("#806000");
-    public static Color Disconnected { get; } = ColorTranslator.FromHtml("#800000");
+    public static Color Connecting { get; } = ColorTranslator.FromHtml("#D66B00");
+    public static Color Disconnected { get; } = ColorTranslator.FromHtml("#C42B1C");
 
     public static bool UseDarkTheme
     {
@@ -52,7 +52,7 @@ partial class Form1
     private ToolStripMenuItem btnUpdates = null!;
     private Label lblStatus = null!;
     private TableLayoutPanel statCards = null!; // shown only while connected
-    private Label statPing = null!, statSuccess = null!, statAvg = null!, statTries = null!;
+    private Label statPing = null!, statHistory = null!;
     private Button btnPing = null!, btnNewScan = null!; // under the stats, only while connected
     private Label lblLastReason = null!; // why the last connection ended
     private ToolStripMenuItem chkShareLan = null!, btnClearCache = null!, btnResetIdentity = null!;
@@ -60,7 +60,7 @@ partial class Form1
     private Label exitText = null!;
     private FlowLayoutPanel exitPanel = null!;
     private ToolStripStatusLabel lblProxyInfo = null!;
-    private Button btnReset = null!;
+    private ToolStripMenuItem btnReset = null!;
     private Label lblProtocol = null!;
     private ComboBox cboProtocol = null!;
     private Label lblScan = null!;
@@ -90,59 +90,78 @@ partial class Form1
         return button;
     }
 
-    // Same-size action button: a symbol over a short caption, filling its column.
-    private static Button ActionButton(string glyph, string caption, string accessibleName) => new()
-    {
-        Text = glyph + "\n" + caption, AccessibleName = accessibleName, Dock = DockStyle.Fill,
-        MinimumSize = new Size(0, 56), Margin = new Padding(3), UseVisualStyleBackColor = true
-    };
-
     // Small card: a muted caption over a bold value; the value label is returned so its text and color can change.
     private static Label StatCard(TableLayoutPanel row, string caption, int column)
     {
         var card = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, Margin = new Padding(3), Padding = new Padding(4), BackColor = Palette.LogBackground };
         card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         card.Paint += (_, e) => ControlPaint.DrawBorder3D(e.Graphics, card.ClientRectangle, Border3DStyle.Etched);
-        card.Controls.Add(new Label { Text = caption, AutoSize = true, Anchor = AnchorStyles.None, ForeColor = Palette.MutedText, Tag = Palette.MutedText });
-        var value = new Label { Text = "-", AutoSize = true, Anchor = AnchorStyles.None, Font = new Font("Segoe UI", 11F, FontStyle.Bold), AccessibleName = caption };
+        card.Controls.Add(new Label { Text = caption, AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Palette.MutedText, Tag = Palette.MutedText });
+        var value = new Label { Text = "-", AutoSize = true, Anchor = AnchorStyles.Left, Font = new Font("Segoe UI", 11F, FontStyle.Bold), AccessibleName = caption };
         card.Controls.Add(value);
         row.Controls.Add(card, column, 0);
         return value;
     }
 
-    // Gray panel with an etched 3D frame, named so tests can find it.
-    private static Panel Card(string name)
+    private TableLayoutPanel Section(TableLayoutPanel parent, string title, int columns = 1)
     {
-        var card = new Panel { Name = name, Dock = DockStyle.Fill, BackColor = Palette.Background, Padding = new Padding(8) };
-        card.Paint += (_, e) => ControlPaint.DrawBorder3D(e.Graphics, card.ClientRectangle, Border3DStyle.Etched);
-        card.Resize += (_, _) => card.Invalidate();
-        return card;
+        var group = new GroupBox
+        {
+            Text = title, Font = new Font("Segoe UI Semibold", 9F), AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top,
+            Padding = new Padding(12, 6, 12, 10), Margin = new Padding(0, 0, 0, 10)
+        };
+        var rows = new TableLayoutPanel
+        {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top,
+            Font = Font, ColumnCount = columns, Margin = Padding.Empty
+        };
+        if (columns == 2) rows.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
+        rows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        group.Controls.Add(rows);
+        parent.Controls.Add(group);
+        return rows;
+    }
+
+    private static void AddSetting(TableLayoutPanel rows, Label label, Control input)
+    {
+        label.Anchor = AnchorStyles.Left;
+        label.Margin = input.Margin = new Padding(0, 0, 0, 8);
+        input.MinimumSize = new Size(0, 26);
+        rows.Controls.Add(label);
+        rows.Controls.Add(input);
     }
 
     private void InitializeComponent()
     {
+        SuspendLayout();
+        RightToLeft = RightToLeft.No;
+        RightToLeftLayout = false;
         Font = new Font("Segoe UI", 9F);
-        var bold = new Font("Segoe UI", 9F, FontStyle.Bold);
 
-        // Three same-size buttons in one row; the caption sits inside, under a symbol.
-        btnConnect = ActionButton("▶", "Connect", "Connect securely");
-        btnConnect.Font = new Font("Segoe UI", 9F, FontStyle.Bold); // the primary one is bold
+        // One large, plain Windows Connect button in the middle; Next shows only while connecting.
+        btnConnect = new Button
+        {
+            Text = "Connect", AccessibleName = "Connect securely", Height = 40, Dock = DockStyle.Top,
+            Margin = new Padding(0, 8, 0, 0), Font = new Font("Segoe UI Semibold", 11F), UseVisualStyleBackColor = true
+        };
         btnConnect.Click += btnConnect_Click;
-        btnReset = ActionButton("↻", "Reset", "Reset order and connect");
-        btnReset.AccessibleDescription = "Forget the learned speeds and order, then connect with Auto";
+        btnReset = new ToolStripMenuItem("&Reset order and connect") { AccessibleDescription = "Forget the learned speeds and order, then connect with Auto" };
         btnReset.Click += btnReset_Click;
-        btnNextProtocol = ActionButton("»", "Next", "Next protocol");
-        btnNextProtocol.Enabled = false;
+        btnNextProtocol = ClassicButton("Skip to &next protocol");
+        btnNextProtocol.AccessibleName = "Next protocol";
+        btnNextProtocol.Anchor = AnchorStyles.None;
+        btnNextProtocol.Margin = new Padding(0, 8, 0, 0);
+        btnNextProtocol.Enabled = btnNextProtocol.Visible = false;
         btnNextProtocol.AccessibleDescription = "Stop the current protocol attempt and try the next one";
         btnNextProtocol.Click += btnNextProtocol_Click;
-        var actionRow = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 1, Margin = new Padding(0, 6, 0, 6) };
-        for (var i = 0; i < 3; i++) actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3)); // equal width at any window size
+        var actionRow = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         actionRow.Controls.Add(btnConnect, 0, 0);
-        actionRow.Controls.Add(btnReset, 1, 0);
-        actionRow.Controls.Add(btnNextProtocol, 2, 0);
+        actionRow.Controls.Add(btnNextProtocol, 0, 1);
         numTrySeconds = new NumericUpDown
         {
-            Minimum = 5, Maximum = 3600, Width = 60, Margin = new Padding(0, 0, 0, 6),
+            Minimum = 5, Maximum = 3600, AutoSize = false, Size = new Size(82, 26), Margin = Padding.Empty,
             AccessibleName = "Auto protocol try seconds",
             AccessibleDescription = "Seconds Auto waits for each protocol before trying the next one"
         };
@@ -158,30 +177,38 @@ partial class Form1
         btnUpdates.Click += async (_, _) => await CheckUpdatesAsync(interactive: true);
 
         // The connected protocol's history on this device; empty while not connected.
-        lblStatus = new Label { Text = "●  Disconnected", ForeColor = Palette.Disconnected, AutoSize = true, Font = new Font("Segoe UI", 10F, FontStyle.Bold), Margin = new Padding(0, 0, 0, 0), AccessibleName = "Connection status: Disconnected" };
-        // Status bar along the bottom, with a sunken pane; no sizing grip since the size is locked.
-        lblProxyInfo = new ToolStripStatusLabel($"Local proxy: 127.0.0.1:{Aether.ProxyPort} (HTTP + SOCKS5)") { Spring = false, TextAlign = ContentAlignment.MiddleLeft, BorderSides = ToolStripStatusLabelBorderSides.All, BorderStyle = Border3DStyle.SunkenOuter, AccessibleName = "Local proxy information" };
+        lblStatus = new Label { Text = "●  Disconnected", ForeColor = Palette.Disconnected, AutoSize = true, Margin = new Padding(0, 0, 0, 0), AccessibleName = "Connection status: Disconnected" };
+        lblProxyInfo = new ToolStripStatusLabel($"Local proxy: 127.0.0.1:{Aether.ProxyPort}") { Spring = false, TextAlign = ContentAlignment.MiddleLeft, AccessibleName = "Local proxy information" };
         statusBar = new StatusStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, SizingGrip = false };
         statusBar.Items.Add(lblProxyInfo);
-        statusBar.Items.Add(new ToolStripStatusLabel($"AetherGui {Aether.AppVersion}") { Spring = true, TextAlign = ContentAlignment.MiddleRight });
+        statusBar.Items.Add(new ToolStripStatusLabel($"v{Aether.AppVersion}  ") { Spring = true, TextAlign = ContentAlignment.MiddleRight });
         var lnkGitHub = new ToolStripStatusLabel("GitHub") { IsLink = true, ToolTipText = "Source code on GitHub", AccessibleName = "Source code on GitHub" };
         lnkGitHub.Click += (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo($"https://github.com/{Aether.GuiRepo}") { UseShellExecute = true });
         statusBar.Items.Add(lnkGitHub);
-        // Tall enough to show the classic chunky blocks.
         prgConnecting = new ProgressBar
         {
             Style = SystemInformation.UIEffectsEnabled ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous,
-            Value = 100, MarqueeAnimationSpeed = 30, Dock = DockStyle.Top, Height = 14, Visible = false,
+            Value = 100, MarqueeAnimationSpeed = 30, Dock = DockStyle.Top, Height = 6, Visible = false,
             Margin = new Padding(0, 4, 0, 0)
         };
 
-        lblProtocol = new Label { Text = "Protocol", Font = bold, AutoSize = true, Margin = new Padding(0, 8, 0, 2) };
-        cboProtocol = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Top, DropDownWidth = 360, Margin = new Padding(0, 0, 0, 4), AccessibleName = "Connection protocol", DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 17 };
+        lblProtocol = new Label { Text = "Protocol", AutoSize = true, Margin = new Padding(0, 8, 0, 2) };
+        cboProtocol = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Top, DropDownWidth = 360, Margin = new Padding(0, 0, 0, 4), AccessibleName = "Connection protocol", DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 20 };
         cboProtocol.DrawItem += DrawProtocolItem;
-        lblScan = new Label { Text = "Server search", Font = bold, AutoSize = true, Margin = new Padding(0, 6, 0, 2) };
+        lblScan = new Label { Text = "Server search", AutoSize = true, Margin = new Padding(0, 6, 0, 2) };
         cboScan = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Top, DropDownWidth = 360, Margin = new Padding(0, 0, 0, 4), AccessibleName = "Server search mode" };
+        cboScan.DrawMode = DrawMode.OwnerDrawFixed;
+        cboScan.ItemHeight = cboProtocol.ItemHeight;
+        cboScan.DrawItem += (_, e) =>
+        {
+            e.DrawBackground();
+            if (e.Index >= 0)
+                TextRenderer.DrawText(e.Graphics, cboScan.GetItemText(cboScan.Items[e.Index]), e.Font, e.Bounds,
+                    e.ForeColor, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            e.DrawFocusRectangle();
+        };
 
-        chkSysProxy = new CheckBox { Text = "Set Windows system proxy", AutoSize = true, Margin = new Padding(0, 8, 0, 0) };
+        chkSysProxy = new ToggleSwitch("Windows system proxy");
         chkStartup = new ToolStripMenuItem("&Connect on startup") { CheckOnClick = true };
         chkPsiphon = new ToolStripMenuItem("Open &Psiphon after connecting") { CheckOnClick = true };
         chkShareLan = new ToolStripMenuItem("Share proxy on local &network")
@@ -192,7 +219,7 @@ partial class Form1
         menu = new MenuStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, Dock = DockStyle.Top };
         menu.Items.AddRange([
             new ToolStripMenuItem("&Options", null, chkStartup, chkPsiphon, chkShareLan),
-            new ToolStripMenuItem("&Tools", null, btnCoreSettings, btnCoreInput, btnInfo, new ToolStripSeparator(), btnClearCache, btnResetIdentity),
+            new ToolStripMenuItem("&Tools", null, btnReset, new ToolStripSeparator(), btnCoreSettings, btnCoreInput, btnInfo, new ToolStripSeparator(), btnClearCache, btnResetIdentity),
             new ToolStripMenuItem("&Help", null, btnUpdates)]);
 
         var status = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Top, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
@@ -201,23 +228,33 @@ partial class Form1
         lblStatus.Anchor = AnchorStyles.Left;
         status.Controls.Add(lblStatus, 0, 0);
 
-        var tryRow = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, WrapContents = true, Margin = Padding.Empty };
-        tryRow.Controls.Add(new Label { Text = "Auto try (seconds)", AutoSize = true, Margin = new Padding(0, 5, 4, 0) });
-        tryRow.Controls.Add(numTrySeconds);
-        chkRealDelayTest = new CheckBox
+        var tryRow = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, WrapContents = false, Margin = Padding.Empty };
+        // NumericUpDown forces its native font height. Center its borderless editor
+        // in a DPI-scaled frame matching the two combo boxes.
+        var retryFrame = new TableLayoutPanel { Size = new Size(82, 26), Margin = Padding.Empty, Padding = new Padding(3, 0, 3, 0), ColumnCount = 1, RowCount = 1 };
+        numTrySeconds.BorderStyle = BorderStyle.None;
+        retryFrame.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        retryFrame.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        numTrySeconds.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        retryFrame.Paint += (_, e) => ControlPaint.DrawBorder(e.Graphics, retryFrame.ClientRectangle,
+            SystemInformation.HighContrast ? SystemColors.WindowText : DarkAppearance ? Palette.DarkMutedText : Color.FromArgb(181, 181, 181),
+            ButtonBorderStyle.Solid);
+        retryFrame.Controls.Add(numTrySeconds);
+
+        tryRow.Controls.Add(retryFrame);
+        tryRow.Controls.Add(new Label { Text = "seconds", AutoSize = true, Margin = new Padding(8, 5, 0, 0) });
+        chkRealDelayTest = new ToggleSwitch("Real delay test")
         {
-            Text = "Real delay test", AutoSize = true, Margin = new Padding(12, 3, 0, 6),
             AccessibleDescription = "Verify internet access and measure delay through the tunnel. When off, only the local proxy is checked."
         };
-        tryRow.Controls.Add(chkRealDelayTest);
 
-        // The connected protocol's numbers as four small cards, like the Android app.
-        statCards = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, RowCount = 2, Margin = new Padding(0, 0, 0, 6), Visible = false, AccessibleName = "Connected protocol stats" };
-        for (var i = 0; i < 4; i++) statCards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
+        // One card, like the Android app: the ping, with the protocol's history on a muted line under it.
+        statCards = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 2, Margin = new Padding(0, 0, 0, 6), Visible = false, AccessibleName = "Connected protocol stats" };
+        for (var i = 0; i < 2; i++) statCards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         statPing = StatCard(statCards, "Ping", 0);
-        statSuccess = StatCard(statCards, "Success", 1);
-        statAvg = StatCard(statCards, "Avg time", 2);
-        statTries = StatCard(statCards, "Tries", 3);
+        statCards.SetColumnSpan(statPing.Parent!, 2);
+        statHistory = new Label { Text = "-", AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Palette.MutedText, Tag = Palette.MutedText, AccessibleName = "Protocol history" };
+        statPing.Parent!.Controls.Add(statHistory);
         btnPing = ClassicButton("&Ping test");
         btnPing.Dock = DockStyle.Fill;
         btnPing.Margin = new Padding(3);
@@ -229,9 +266,7 @@ partial class Form1
         btnNewScan.AccessibleDescription = "Look for a new gateway for this protocol";
         btnNewScan.Click += (_, _) => NewScan();
         statCards.Controls.Add(btnPing, 0, 1);
-        statCards.SetColumnSpan(btnPing, 2);
-        statCards.Controls.Add(btnNewScan, 2, 1);
-        statCards.SetColumnSpan(btnNewScan, 2);
+        statCards.Controls.Add(btnNewScan, 1, 1);
         lblLastReason = new Label { AutoSize = true, Visible = false, ForeColor = Palette.MutedText, Tag = Palette.MutedText, Margin = new Padding(0, 0, 0, 6), AccessibleName = "Last disconnect" };
 
         // Exit location: only the country flag, shown while connected. Never show the exit IP.
@@ -241,67 +276,73 @@ partial class Form1
         exitPanel.Controls.Add(exitFlag);
         exitPanel.Controls.Add(exitText);
 
-        var controlLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 14, Margin = Padding.Empty };
-        controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // fit the panel, never the content
-        for (var i = 0; i < 13; i++) controlLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        // The buttons sit right under the status so they stay in view; the rest scrolls if large text needs more room.
-        controlLayout.Controls.Add(status, 0, 0);
-        controlLayout.Controls.Add(prgConnecting, 0, 1);
-        controlLayout.Controls.Add(actionRow, 0, 2);
-        controlLayout.Controls.Add(statCards, 0, 3);
+        var controlLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Margin = Padding.Empty };
+        controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var connection = Section(controlLayout, "Connection");
         status.Controls.Add(exitPanel, 1, 0);
-        controlLayout.Controls.Add(lblLastReason, 0, 4);
-        controlLayout.Controls.Add(tryRow, 0, 5);
-        controlLayout.Controls.Add(lblProtocol, 0, 6);
-        controlLayout.Controls.Add(cboProtocol, 0, 7);
-        controlLayout.Controls.Add(lblScan, 0, 8);
-        controlLayout.Controls.Add(cboScan, 0, 9);
-        controlLayout.Controls.Add(chkSysProxy, 0, 10);
-        chkTun = new CheckBox { Text = "TUN mode: all apps (needs admin)", AutoSize = true, Margin = new Padding(0, 4, 0, 0), AccessibleName = "Full-device TUN mode" };
-        controlLayout.Controls.Add(chkTun, 0, 11);
-        chkShowLog = new CheckBox { Text = "Show latest activity", AutoSize = true, Margin = new Padding(0, 4, 0, 2) };
-        controlLayout.Controls.Add(chkShowLog, 0, 12);
-        chkTheme = new CheckBox
+        connection.Controls.AddRange([status, prgConnecting, actionRow, statCards, lblLastReason]);
+
+        var settings = Section(controlLayout, "Connection Settings", 2);
+        AddSetting(settings, lblProtocol, cboProtocol);
+        AddSetting(settings, lblScan, cboScan);
+        AddSetting(settings, new Label { Text = "Auto retry", AutoSize = true }, tryRow);
+        settings.Controls.Add(chkRealDelayTest);
+        settings.SetColumnSpan(chkRealDelayTest, 2);
+
+        var network = Section(controlLayout, "Network");
+        chkTun = new ToggleSwitch("TUN mode") { AccessibleName = "Full-device TUN mode" };
+        chkSysProxy.Margin = new Padding(0, 0, 0, 8);
+        network.Controls.Add(chkSysProxy);
+        network.Controls.Add(chkTun);
+        network.Controls.Add(new Label
         {
-            Name = "chkTheme", Text = "&Dark theme", AutoSize = true, Margin = new Padding(0, 4, 0, 6),
-            AccessibleName = "Dark theme", AccessibleDescription = "Checked uses Dark; unchecked uses Light. Windows contrast themes take priority."
+            Text = "All applications · Requires administrator", AutoSize = true,
+            Font = new Font("Segoe UI", 8.25F), Margin = Padding.Empty, Tag = Palette.MutedText
+        });
+
+        var preferences = Section(controlLayout, "Preferences");
+        chkShowLog = new ToggleSwitch("Show latest activity") { Margin = new Padding(0, 0, 0, 8) };
+        chkTheme = new ToggleSwitch("&Dark theme")
+        {
+            Name = "chkTheme", AccessibleName = "Dark theme",
+            AccessibleDescription = "Checked uses Dark; unchecked uses Light. Windows contrast themes take priority."
         };
-        controlLayout.Controls.Add(chkTheme, 0, 13);
+        preferences.Controls.AddRange([chkShowLog, chkTheme]);
 
         // Small sunken log of the latest lines that fills the space left under the controls.
         txtMiniLog = new RichTextBox
         {
             Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.Fixed3D, BackColor = Palette.LogBackground,
-            Font = new Font("Courier New", 8.25F), ScrollBars = RichTextBoxScrollBars.Vertical, MinimumSize = new Size(0, 40),
+            Font = Font, ScrollBars = RichTextBoxScrollBars.Vertical, MinimumSize = new Size(0, 40),
             DetectUrls = false, // RichEdit's fixed link color is unreadable on a dark background.
             TabStop = false, AccessibleName = "Latest activity", Visible = false // hidden until Show latest activity is ticked
         };
 
         var controlScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty }; // scrollbar only when needed
-        // Docked controls lay out last-added first: the controls take the top, the mini log fills the rest.
-        controlScroll.Controls.Add(txtMiniLog);
-        controlScroll.Controls.Add(controlLayout);
-
-        connectionCard = Card("connectionPanel");
-        connectionCard.Controls.Add(controlScroll);
-
-        shell = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(8), ColumnCount = 1, RowCount = 1, BackColor = Palette.Background };
-        shell.Controls.Add(connectionCard, 0, 0);
+        connectionCard = controlScroll;
+        connectionCard.Name = "connectionPanel";
+        shell = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(12, 10, 12, 2), ColumnCount = 1 };
+        shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        shell.Controls.Add(controlLayout);
+        txtMiniLog.Margin = new Padding(0, 0, 0, 10);
+        txtMiniLog.Height = 100;
+        txtMiniLog.Dock = DockStyle.Top;
+        shell.Controls.Add(txtMiniLog);
+        controlScroll.Controls.Add(shell);
 
         Text = "Aether — Private network client";
         AutoScaleDimensions = new SizeF(96F, 96F); // without this, AutoScaleMode.Dpi does nothing and text renders tiny on high-DPI screens
         AutoScaleMode = AutoScaleMode.Dpi;
         BackColor = Palette.Background;
-        Size = new Size(520, 720);
-        FormBorderStyle = FormBorderStyle.FixedSingle; // size is locked; only Show latest activity changes the height
-        MaximizeBox = false;
-        MinimumSize = new Size(460, 540); // sized for the hidden log; ShowLog grows it
+        ClientSize = new Size(440, 544);
+        MinimumSize = new Size(400, 360);
         StartPosition = FormStartPosition.CenterScreen;
         KeyPreview = true;
         // Docked controls lay out last-added first: the menu takes the top, then the shell fills the rest.
-        Controls.Add(shell);
+        Controls.Add(connectionCard);
         Controls.Add(statusBar);
         Controls.Add(menu);
         MainMenuStrip = menu;
+        ResumeLayout(true);
     }
 }

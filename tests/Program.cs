@@ -348,6 +348,9 @@ static class Checks
         var parts = CoreSettingsForm.StatParts(stats[0]);
         Check(parts[0].Color == Palette.Connected && parts[1].Color == Palette.Disconnected && parts[2].Color == Palette.Connected && parts[3].Color == Palette.Connected,
             "Stat numbers carry meaning colors");
+        var before = new ProtocolStat(2, 0, 4000, 100);
+        Check(before.After(true, 4) is { Ok: 3, Fail: 0, TotalMs: 4004 } && before.After(false, 0) == new ProtocolStat(2, 1, 4000, 100),
+            "A connection without internet counts as one failure, not a success");
         Check(Aether.SortByStats([1, 2, 3, 0], new Dictionary<int, ProtocolStat> { [0] = new(5, 1, 9000), [1] = new(0, 3), [3] = new(1, 0, 4000) })
             .SequenceEqual([3, 0, 2, 1]), "Worked protocols lead, untried keep order, only-failed go last");
         ApplicationConfiguration.Initialize();
@@ -359,18 +362,20 @@ static class Checks
             for (var p = c.Parent; p is not null and not Form; p = p.Parent) r.Offset(p.Location);
             return r;
         }
-        foreach (var scale in new[] { 1f, 1.5f, 2f })
+        foreach (var scale in new[] { 1f, 1.25f, 1.5f, 2f })
         {
             using var main = new Form1();
             main.Font = new Font(main.Font.FontFamily, 9f * scale);
             main.Size = main.MinimumSize;
             main.PerformLayout();
-            var buttons = new[] { "Connect securely", "Reset order and connect", "Next protocol" }
-                .Select(name => InForm(All(main).OfType<Button>().First(b => b.AccessibleName == name))).ToArray();
+            var connect = InForm(All(main).OfType<Button>().First(b => b.AccessibleName == "Connect securely"));
             var panel = InForm(main.Controls.Find("connectionPanel", true)[0]);
-            Check(buttons.All(panel.Contains), $"Action buttons inside their panel at {scale:0.#}x text");
-            Check(buttons.All(b => Math.Abs(b.Width - buttons[0].Width) <= 2 && b.Height == buttons[0].Height && b.Top == buttons[0].Top),
-                $"Action buttons share one row, size and shape at {scale:0.#}x text ({string.Join(" | ", buttons)})");
+            Check(panel.Contains(connect) && connect.Width >= 200 && connect.Height >= main.LogicalToDeviceUnits(38)
+                && Math.Abs(connect.Left + connect.Width / 2 - (panel.Left + panel.Width / 2)) <= 24,
+                $"One large Connect button, centered in its panel at {scale:0.#}x text ({connect} in {panel})");
+            Check(!All(main).OfType<Button>().Any(b => b.AccessibleName == "Reset order and connect")
+                && main.MainMenuStrip!.Items.OfType<ToolStripMenuItem>().SelectMany(m => m.DropDownItems.OfType<ToolStripMenuItem>()).Any(i => i.Text == "&Reset order and connect"),
+                $"Reset lives in the Tools menu, not on the main window at {scale:0.#}x text");
         }
         {
             using var main = new Form1();
@@ -379,8 +384,9 @@ static class Checks
             Check(All(main).OfType<CheckBox>().Any(c => c.AccessibleName == "Full-device TUN mode"), "The full-device TUN toggle is on the main window");
             var seconds = All(main).OfType<NumericUpDown>().First(n => n.AccessibleName == "Auto protocol try seconds");
             var delay = All(main).OfType<CheckBox>().Single(c => c.Text == "Real delay test");
-            Check(delay.Parent == seconds.Parent && delay.Left >= seconds.Right && delay.Checked == Aether.RealDelayTest,
-                "Main delay toggle sits next to Auto try and reflects the saved preference");
+            Check(InForm(delay).Top >= InForm(seconds).Bottom && delay.Checked == Aether.RealDelayTest
+                && All(main).OfType<CheckBox>().Select(c => InForm(c).Right).Distinct().Count() == 1,
+                "Delay follows Auto retry, reflects the saved preference and aligns with the other switches");
             Check(!next.Enabled && seconds.Minimum == 5 && seconds.Maximum == 3600
                 && seconds.Value >= seconds.Minimum && seconds.Value <= seconds.Maximum,
                 "Next protocol starts disabled and Auto try seconds are editable");
@@ -399,7 +405,7 @@ static class Checks
         {
             using var main = new Form1();
             var cards = All(main).OfType<TableLayoutPanel>().Single(t => t.AccessibleName == "Connected protocol stats");
-            Check(!cards.Visible && cards.Controls.OfType<TableLayoutPanel>().Count() == 4 && cards.Controls.OfType<Button>().Count() == 2, "Four stat cards and the Ping and New scan buttons, hidden until connected");
+            Check(!cards.Visible && cards.Controls.OfType<TableLayoutPanel>().Count() == 1 && cards.Controls.OfType<Button>().Count() == 2, "One stats card and the Ping and New scan buttons, hidden until connected");
             var dir = Environment.GetEnvironmentVariable("AETHER_SHOT_DIR");
             if (dir is not null)
             {

@@ -167,8 +167,7 @@ public partial class Form1 : Form
             await Task.Delay(StartupDelayMs);
             if (chkStartup.Checked && !_connection.IsRunning && btnConnect.Enabled) btnConnect_Click(null, EventArgs.Empty); // not while a core update installs
         };
-        _buttonTimer.Tick += (_, _) => btnConnect.BackColor = LightColorAt(_buttonClock.Elapsed.TotalSeconds / 4);
-        FormClosing += (_, _) => { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; _buttonTimer.Dispose(); _connection.Disconnect(); TunMode.Disable(); KillProcess(); Psiphon.Kill(); SystemProxy.Disable(); };
+        FormClosing += (_, _) => { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; _connection.Disconnect(); TunMode.Disable(); KillProcess(); Psiphon.Kill(); SystemProxy.Disable(); };
     }
 
     private static readonly Bitmap PsiphonIcon = new(typeof(Form1).Assembly.GetManifestResourceStream("psiphon.png")!);
@@ -190,12 +189,20 @@ public partial class Form1 : Form
     private void UpdateProxyInfo()
     {
         if (IsDisposed || Disposing) return;
-        lblProxyInfo.Text = $"Local proxy: 127.0.0.1:{Aether.ProxyPort} (HTTP + SOCKS5)";
+        lblProxyInfo.Text = $"Local proxy: 127.0.0.1:{Aether.ProxyPort}";
         lblProxyInfo.ToolTipText = "HTTP and SOCKS5 are multiplexed on this local port. The proxy is available while connected.";
     }
 
     // The log fills the empty space under the controls; showing it does not resize the window.
-    private void ShowLog(bool show) => txtMiniLog.Visible = show;
+    private void ShowLog(bool show)
+    {
+        int delta = txtMiniLog.Height + txtMiniLog.Margin.Vertical;
+        txtMiniLog.Visible = show;
+        if (WindowState != FormWindowState.Normal) return;
+        var area = Screen.FromControl(this).WorkingArea;
+        Height = Math.Min(Height + (show ? delta : -delta), area.Height);
+        if (Visible && Bottom > area.Bottom) Top = area.Bottom - Height;
+    }
 
     private static void SaveSetting(string name, bool value) => SaveSetting(name, value ? 1 : 0);
 
@@ -208,7 +215,7 @@ public partial class Form1 : Form
     private async void btnConnect_Click(object? sender, EventArgs e)
     {
         if (_connection.IsRunning) { _connection.Disconnect(); return; }
-        btnConnect.Text = "■\nDisconnect";
+        btnConnect.Text = "Disconnect";
         btnConnect.AccessibleName = "Disconnect";
         btnCoreSettings.Enabled = btnReset.Enabled = cboProtocol.Enabled = cboScan.Enabled = numTrySeconds.Enabled = chkRealDelayTest.Enabled = btnUpdates.Enabled = btnClearCache.Enabled = btnResetIdentity.Enabled = chkShareLan.Enabled = false;
         btnNextProtocol.Enabled = true;
@@ -248,7 +255,7 @@ public partial class Form1 : Form
                 btnCoreSettings.Enabled = btnReset.Enabled = cboProtocol.Enabled = cboScan.Enabled = numTrySeconds.Enabled = chkRealDelayTest.Enabled = btnUpdates.Enabled = btnClearCache.Enabled = btnResetIdentity.Enabled = chkShareLan.Enabled = true;
                 btnNextProtocol.Enabled = btnCoreInput.Enabled = false;
                 btnConnect.Enabled = true;
-                btnConnect.Text = "▶\nConnect";
+                btnConnect.Text = "Connect";
                 btnConnect.AccessibleName = "Connect securely";
             }
         }
@@ -279,6 +286,12 @@ public partial class Form1 : Form
     {
         lblLastReason.Text = _lastReason is null ? "" : $"Last disconnect: {_lastReason}";
         lblLastReason.Visible = _lastReason is not null && !_connected;
+    }
+
+    private void ShowHistory(int index)
+    {
+        var st = _stats[index];
+        SetStat(statHistory, $"{st.Ok * 100 / st.Tries}% success · {st.AvgMs / 1000.0:0.0}s avg · {st.Ok}/{st.Tries} tries", Palette.MutedText);
     }
 
     private async Task PingTestAsync()
@@ -367,19 +380,9 @@ public partial class Form1 : Form
         var took = Stopwatch.StartNew();
         var realDelayTest = Aether.RealDelayTest;
         var (connected, ms) = await Aether.WaitConnectedAsync(proc, startupSeconds, ct, realDelayTest, () => coreReady);
-        _connectMs[Array.IndexOf(Aether.Presets, p)] = connected ? (int)took.ElapsedMilliseconds : -1;
-        SaveSetting("ConnectMs", Aether.FormatConnectMs(_connectMs));
-        var index = Array.IndexOf(Aether.Presets, p);
-        var stat = _stats.GetValueOrDefault(index) ?? new ProtocolStat();
-        _stats[index] = connected
-            ? stat with { Ok = stat.Ok + 1, TotalMs = stat.TotalMs + took.ElapsedMilliseconds, LastOk = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }
-            : stat with { Fail = stat.Fail + 1 };
-        SaveSetting("Stats", Aether.FormatStats(_stats));
-        var order = Aether.AutoOrder(_connectMs, Aether.SavedOrder).Select(x => Array.IndexOf(Aether.Presets, x)).ToArray();
-        Aether.SavedOrder = Aether.Rerank(order, _connectMs, Array.IndexOf(Aether.Presets, p));
-        // Both lists follow the history: what worked on top, what only failed at the bottom.
-        Aether.SavedOrder = Aether.SortByStats(Aether.SavedOrder, _stats);
-        RefreshProtocolMenu(Aether.SortByStats(_protocolIndexes.Skip(1), _stats));
+        var index = presetIndex;
+        var stat = _stats.GetValueOrDefault(index) ?? new ProtocolStat(); // before this try
+        RecordTry(index, stat.After(connected, took.ElapsedMilliseconds), connected ? (int)took.ElapsedMilliseconds : -1);
         if (!connected)
         {
             if (Aether.NetworkSignature().Length == 0) _connection.Retry = p; // the network went away, not this protocol
@@ -402,11 +405,7 @@ public partial class Form1 : Form
         var slow = Aether.IsSlowRoute(p);
         SetStatus($"Connected: {p.Name}", Palette.Connected);
         var (verdict, verdictColor) = CoreSettingsForm.Verdict(_stats[index]);
-        var st = _stats[index];
-        var rate = st.Ok * 100 / st.Tries;
-        SetStat(statSuccess, $"{rate}%", rate >= 60 ? Palette.Connected : rate >= 30 ? Palette.Connecting : Palette.Disconnected);
-        SetStat(statAvg, $"{st.AvgMs / 1000.0:0.0}s", st.AvgMs < 5000 ? Palette.Connected : st.AvgMs < 15000 ? Palette.Connecting : Palette.Disconnected);
-        SetStat(statTries, $"{st.Ok}/{st.Tries}", Palette.Accent);
+        ShowHistory(index);
         SetStat(statPing, "-", Palette.MutedText);
         statCards.Visible = true;
         Log($"{p.Name} on this device: {_stats[index].Summary}.", verdictColor);
@@ -415,15 +414,31 @@ public partial class Form1 : Form
             : $"Connected via {p.Name} in {took.Elapsed.TotalSeconds:0.0}s; local proxy ready, internet not tested.");
         // The core's own psiphon modes already run Psiphon; a second one on top only slows it down.
         if (chkPsiphon.Checked && !p.Args.Contains("psiphon")) _ = StartPsiphonAsync(ct); // a download must not hold up the connection monitor below
+        var noInternet = false;
         if (!realDelayTest)
         {
             UpdateProxyInfo();
-            SetStat(statPing, "not tested", Palette.MutedText);
+            // One check right after connecting: an open local proxy alone does not prove the tunnel works.
+            Task<bool>? firstPing = FirstPingFailedAsync(ct);
             while (!proc.HasExited)
             {
                 await Task.Delay(1000, ct);
                 if (NetworkChanged(network)) _restart = "network";
                 if (_restart is not null) break;
+                if (firstPing is { IsCompleted: true } && !dropped)
+                {
+                    noInternet = await firstPing;
+                    firstPing = null;
+                    if (noInternet)
+                    {
+                        RecordTry(index, stat.After(false, 0), -1); // replaces the success recorded above
+                        ShowHistory(index);
+                        if (_protocolIndexes[cboProtocol.SelectedIndex] < 0) break; // Auto moves on
+                        // The user picked this protocol: keep it, but say that it carries nothing.
+                        noInternet = false;
+                        Log($"{p.Name}: no internet through the tunnel. Pick another protocol or Auto.", Palette.Disconnected);
+                    }
+                }
                 if (!dropped) continue;
                 // The core reconnects on its own, but a Psiphon exit may never print "ready" again,
                 // so only a passing light check proves the tunnel is back.
@@ -442,6 +457,7 @@ public partial class Form1 : Form
                 if (_restart is not null) break;
                 if (!back) break;
                 dropped = false;
+                firstPing = null; // the check that ended the drop already proved the tunnel
                 SetStatus($"Connected: {p.Name}", Palette.Connected);
                 Log($"{p.Name}: tunnel is back.", Palette.Connected);
             }
@@ -475,11 +491,45 @@ public partial class Form1 : Form
         else
         {
             _lastReason = proc.HasExited ? "The core stopped"
+                : noInternet ? $"{p.Name} had no internet"
                 : realDelayTest ? "The delay test failed repeatedly" : "The tunnel dropped and did not come back";
             Log($"{p.Name}: connection lost, switching.");
         }
         KillProcess();
         ShowLastReason();
+    }
+
+    private void RecordTry(int index, ProtocolStat stat, int connectMs)
+    {
+        _connectMs[index] = connectMs;
+        SaveSetting("ConnectMs", Aether.FormatConnectMs(_connectMs));
+        _stats[index] = stat;
+        SaveSetting("Stats", Aether.FormatStats(_stats));
+        var order = Aether.AutoOrder(_connectMs, Aether.SavedOrder).Select(x => Array.IndexOf(Aether.Presets, x)).ToArray();
+        Aether.SavedOrder = Aether.Rerank(order, _connectMs, index);
+        // Both lists follow the history: what worked on top, what only failed at the bottom.
+        Aether.SavedOrder = Aether.SortByStats(Aether.SavedOrder, _stats);
+        RefreshProtocolMenu(Aether.SortByStats(_protocolIndexes.Skip(1), _stats));
+    }
+
+    // The automatic ping after connecting, tried twice. True only when the tunnel itself carries nothing:
+    // a missing network or a restart is not the protocol's failure.
+    private async Task<bool> FirstPingFailedAsync(CancellationToken ct)
+    {
+        SetStat(statPing, "testing", Palette.MutedText);
+        try
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                if (i > 0) await Task.Delay(3000, ct);
+                if (await Aether.PingAsync(ct, slow: true) is not { } ms) continue;
+                SetStat(statPing, $"{ms} ms", PingColor(ms));
+                return false;
+            }
+            SetStat(statPing, "timeout", PingColor(null));
+            return _restart is null && Aether.NetworkSignature().Length != 0;
+        }
+        catch (OperationCanceledException) { return false; }
     }
 
     private bool _psiphonStarting;
@@ -556,6 +606,7 @@ public partial class Form1 : Form
         if (_connection.IsRunning) return;
         using var dialog = new CoreSettingsForm(_coreOptions, _connectMs, _protocolIndexes.Skip(1).ToArray(), _stats);
         dialog.OrderChanged += (menu, auto) => { Aether.SavedOrder = auto; RefreshProtocolMenu(menu); };
+        StyleControls(dialog);
         if (dialog.ShowDialog(this) == DialogResult.OK)
         {
             _coreOptions = dialog.Options;
@@ -650,6 +701,7 @@ public partial class Form1 : Form
         layout.Controls.Add(input);
         var send = new Button { Text = "Send", DialogResult = DialogResult.OK, AutoSize = true };
         layout.Controls.Add(send); dialog.Controls.Add(layout); dialog.AcceptButton = send;
+        StyleControls(dialog);
         if (dialog.ShowDialog(this) != DialogResult.OK || input.Text.Length == 0) return;
         if (_process != proc) { Log("Core changed; input was not sent."); return; }
         try
@@ -697,8 +749,8 @@ public partial class Form1 : Form
         prgConnecting.Style = SystemInformation.UIEffectsEnabled ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous;
         prgConnecting.Value = 0;
         prgConnecting.AccessibleName = "Connection progress";
-        prgConnecting.Visible = color == Palette.Connecting;
-        AnimateConnectButton(color == Palette.Connecting);
+        prgConnecting.Visible = btnNextProtocol.Visible = color == Palette.Connecting;
+        ApplyConnectAppearance();
     }
 
     // Light colors the Connect button drifts through while connecting, same as the Android app; t runs 0..1.
@@ -711,21 +763,6 @@ public partial class Form1 : Form
         Color a = LightColors[(int)x % LightColors.Length], b = LightColors[((int)x + 1) % LightColors.Length];
         int Mix(int from, int to) => (int)Math.Round(from + (to - from) * f);
         return Color.FromArgb(Mix(a.R, b.R), Mix(a.G, b.G), Mix(a.B, b.B));
-    }
-
-    private readonly System.Windows.Forms.Timer _buttonTimer = new() { Interval = 50 };
-    private readonly Stopwatch _buttonClock = new();
-
-    // Only the fill color changes; size and shape stay. Holds one color when Windows animations are off.
-    private void AnimateConnectButton(bool on)
-    {
-        if (on == _buttonClock.IsRunning) return; // already in that state
-        if (!on)
-        {
-            _buttonTimer.Stop(); _buttonClock.Reset();
-        }
-        else _buttonClock.Restart();
-        ApplyConnectAppearance();
     }
 
     private void Log(string msg) => Log(msg, null);
