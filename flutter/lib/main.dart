@@ -135,6 +135,8 @@ class _HomePageState extends State<HomePage> {
   String? _restart;
   String? _lastReason; // why the last connection ended, shown on Home
   bool _paused = false; // Pause closed the VPN; the core keeps running
+  // Reconnecting turns the VPN back on, so a network change during Pause waits for Resume.
+  bool get _restartNow => _restart != null && !_paused;
   String _splitMode =
       'off'; // split tunneling: off, include (only selected apps), exclude
   var _splitApps = <String>{};
@@ -329,6 +331,41 @@ class _HomePageState extends State<HomePage> {
       ? '${(bps / (1 << 20)).toStringAsFixed(1)} MB/s'
       : '${(bps / 1024).toStringAsFixed(bps < 10240 ? 1 : 0)} KB/s';
 
+  // Both lists follow the history: what worked on top, what only failed at the bottom. ms is -1 after a failure.
+  void _rankAfterTry(int presetIndex, int ms) {
+    _connectMs[presetIndex] = ms;
+    _order = Aether.rerank(_autoIndexes(_order), _connectMs, presetIndex);
+    _order = Aether.sortByStats(_order, _stats);
+    _menuOrder = Aether.sortByStats(_menuOrder, _stats);
+    _saveSettings();
+  }
+
+  // The automatic ping after connecting, tried twice. True only when the tunnel itself carries nothing:
+  // a missing network, a pause, a restart or real downloads are not the protocol's failure.
+  Future<bool> _firstPingFailed(Cancel ct) async {
+    _setDelay('testing');
+    try {
+      for (var i = 0; i < 2; i++) {
+        if (i > 0) await ct.delay(3000);
+        final ms = await Aether.ping(ct, timeout: const Duration(seconds: 10));
+        ct.check();
+        if (ms != null) {
+          _setDelay('$ms ms');
+          return false;
+        }
+      }
+      _setDelay('timeout');
+      final recentData =
+          DateTime.now().millisecondsSinceEpoch - _lastRxAt < 20000;
+      return !recentData &&
+          !_paused &&
+          _restart == null &&
+          await Aether.networkAvailable();
+    } on Cancelled {
+      return false; // disconnected meanwhile
+    }
+  }
+
   Future<void> _pingTest() async {
     final ct = _ct;
     if (ct == null) return;
@@ -342,7 +379,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _newScan() {
-    if (_ct == null || _statusColor != seaGreen) return;
+    if (_ct == null || _paused || _statusColor != seaGreen) return;
     _restart = 'rescan';
     _step('New scan requested.', orange);
   }
@@ -800,33 +837,17 @@ class _HomePageState extends State<HomePage> {
       await _stopAttempt(ct: ct); // says nothing about this preset
       return;
     }
-    _connectMs[Aether.presets.indexOf(p)] = connected
-        ? took.elapsedMilliseconds
-        : -1;
+    final tookMs = took.elapsedMilliseconds;
     final stat = _stats.putIfAbsent(
       Aether.presets.indexOf(p),
       () => ProtocolStat(),
     );
     if (connected) {
-      stat.ok++;
-      stat.totalMs += took.elapsedMilliseconds;
-      stat.lastOk = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      stat.consecutiveFailures = 0;
-      stat.lastFailure = 0;
+      stat.recordOk(tookMs);
     } else {
-      stat.fail++;
-      stat.consecutiveFailures++;
-      stat.lastFailure = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      stat.recordFail();
     }
-    _order = Aether.rerank(
-      _autoIndexes(_order),
-      _connectMs,
-      Aether.presets.indexOf(p),
-    );
-    // Both lists follow the history: what worked on top, what only failed at the bottom.
-    _order = Aether.sortByStats(_order, _stats);
-    _menuOrder = Aether.sortByStats(_menuOrder, _stats);
-    _saveSettings();
+    _rankAfterTry(presetIndex, connected ? tookMs : -1);
     if (!connected) {
       final failure = proc.exited
           ? '${p.name}: process exited.'
@@ -886,11 +907,23 @@ class _HomePageState extends State<HomePage> {
     if (_vpn) _startTraffic();
     final slow = Aether.isSlowRoute(p);
     final probeTimeout = Duration(seconds: slow ? 15 : 3);
+    var noInternet = false;
     if (!realDelayTest) {
-      _setDelay('not tested');
+      // One check right after connecting: an open local proxy alone does not prove the tunnel works.
+      unawaited(_firstPingFailed(ct).then((failed) => noInternet = failed));
       while (!proc.exited) {
         await ct.delay(1000);
-        if (_restart != null) break;
+        if (_restartNow) break;
+        if (noInternet && !dropped) {
+          stat.turnOkIntoFail(tookMs);
+          _rankAfterTry(presetIndex, -1);
+          if (_preset < 0) break; // Auto moves on
+          // The user picked this protocol: keep it, but say that it carries nothing.
+          noInternet = false;
+          _logError(
+            '${p.name}: no internet through the tunnel. Pick another protocol or Auto.',
+          );
+        }
         if (!dropped) continue;
         // The core reconnects on its own, but a Psiphon exit may never print "ready" again,
         // so only a working light check proves the tunnel is back.
@@ -903,7 +936,7 @@ class _HomePageState extends State<HomePage> {
         var deadline = DateTime.now().add(const Duration(seconds: 60));
         var back = false;
         while (!back &&
-            _restart == null &&
+            !_restartNow &&
             !proc.exited &&
             DateTime.now().isBefore(deadline)) {
           await ct.delay(5000);
@@ -915,7 +948,7 @@ class _HomePageState extends State<HomePage> {
           back = await Aether.ping(ct, timeout: probeTimeout) != null;
         }
         if (!back) break;
-        dropped = false;
+        dropped = noInternet = false;
         _connection.transition(ConnectionPhase.connected);
         _setStatus('Connected: ${p.name}', seaGreen);
         if (mounted) setState(() => _error = null);
@@ -926,10 +959,10 @@ class _HomePageState extends State<HomePage> {
       final limit = slow ? 5 : 2;
       for (var fails = 0; fails < limit;) {
         _setDelay(ms == null ? 'timeout' : '$ms ms');
-        for (var i = 0; i < (slow ? 8 : 5) && _restart == null; i++) {
+        for (var i = 0; i < (slow ? 8 : 5) && !_restartNow; i++) {
           await ct.delay(1000);
         }
-        if (proc.exited || _restart != null) break;
+        if (proc.exited || _restartNow) break;
         ms = await Aether.ping(ct, timeout: probeTimeout);
         final recentData =
             DateTime.now().millisecondsSinceEpoch - _lastRxAt < 20000;
@@ -950,6 +983,8 @@ class _HomePageState extends State<HomePage> {
     }
     _lastReason = proc.exited
         ? 'The core stopped'
+        : noInternet
+        ? '${p.name} had no internet'
         : realDelayTest
         ? 'The delay test failed repeatedly'
         : 'The tunnel dropped and did not come back';
@@ -1433,18 +1468,15 @@ class _HomePageState extends State<HomePage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // All three actions share one row: same size and shape, status color only on Connect.
-                  Row(
-                    children: [
-                      Expanded(child: _powerButton(busy)),
-                      const SizedBox(width: 12),
-                      Expanded(child: _resetConnectButton(busy)),
-                      const SizedBox(width: 12),
-                      Expanded(child: _nextButton(busy)),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  _routeLine(),
+                  Center(child: _powerButton(busy)),
+                  const SizedBox(height: 4),
+                  Center(child: _statusPill()),
+                  const SizedBox(height: 10),
+                  Center(child: _routeLine()),
+                  if (busy && _statusColor != seaGreen) ...[
+                    const SizedBox(height: 12),
+                    Center(child: _nextButton()),
+                  ],
                   if (_statusColor == orange &&
                       (_route?.toLowerCase().contains('tor') ?? false)) ...[
                     const SizedBox(height: 12),
@@ -1576,8 +1608,6 @@ class _HomePageState extends State<HomePage> {
                     const SizedBox(height: 8),
                   ],
                   if (!_vpn) ...[_proxyCard(), const SizedBox(height: 8)],
-                  _quickSettings(),
-                  const SizedBox(height: 8),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
@@ -1612,84 +1642,8 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  // Large square on/off button: red when off, cycling light colors while connecting, green when on; the ping shows beside it.
-  // The icon (power, cancel, shield) and the screen-reader label carry the state too, so color is never the only signal.
-  static const _actionHeight = 72.0;
-  static final _actionShape = RoundedRectangleBorder(
-    borderRadius: BorderRadius.circular(16),
-  );
-
-  // Icon with a small label inside the button.
-  Widget _buttonBody(IconData icon, String label, [Color? color]) => Column(
-    mainAxisAlignment: MainAxisAlignment.center,
-    children: [
-      Icon(icon, size: 30, color: color),
-      const SizedBox(height: 4),
-      ExcludeSemantics(
-        child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 11, color: color),
-        ),
-      ),
-    ],
-  );
-
-  Widget _squareButton(Color color, IconData icon, String label) =>
-      FilledButton(
-        onPressed: _connect,
-        style: FilledButton.styleFrom(
-          backgroundColor: color,
-          padding: const EdgeInsets.symmetric(horizontal: 4),
-          shape: _actionShape,
-        ),
-        child: _buttonBody(icon, label, Palette.background),
-      );
-
-  // Secondary actions: same size and shape as Connect, neutral tonal color.
-  Widget _tonalAction({
-    Key? key,
-    required String tooltip,
-    required IconData icon,
-    required String label,
-    required VoidCallback? onPressed,
-    required Color background,
-    required Color foreground,
-  }) => SizedBox(
-    height: _actionHeight,
-    child: Tooltip(
-      message: tooltip,
-      child: FilledButton(
-        key: key,
-        onPressed: onPressed,
-        style: FilledButton.styleFrom(
-          backgroundColor: background,
-          foregroundColor: foreground,
-          // Disabled keeps its hue, only quieter, so the row stays colored when Next is idle.
-          disabledBackgroundColor: background.withValues(alpha: 0.45),
-          disabledForegroundColor: foreground.withValues(alpha: 0.5),
-          padding: const EdgeInsets.symmetric(horizontal: 4),
-          shape: _actionShape,
-        ),
-        child: _buttonBody(icon, label),
-      ),
-    ),
-  );
-
-  Widget _nextButton(bool busy) => _tonalAction(
-    key: const Key('nextProtocol'),
-    tooltip: 'Next protocol',
-    icon: Icons.skip_next_rounded,
-    label: 'Next',
-    background: Theme.of(context).brightness == Brightness.dark
-        ? Palette.nextBg
-        : const Color(0xFFD8EEFF),
-    foreground: _ink(Palette.next),
-    onPressed: busy ? _nextProtocol : null,
-  );
-
-  // Light colors the connecting button cycles through, blended smoothly; t runs 0..1.
+  // One big round on/off button, as in 8vpn: red when off, cycling light colors with pulsing rings while
+  // connecting (tap to cancel), green when on. The icon and the screen-reader label carry the state too.
   static const _lightColors = [
     Color(0xFFFDE68A), // amber
     Color(0xFFFBCFE8), // pink
@@ -1709,35 +1663,137 @@ class _HomePageState extends State<HomePage> {
 
   Widget _powerButton(bool busy) {
     final connected = _statusColor == seaGreen;
-    final icon = connected
-        ? Icons.shield_rounded
-        : Icons.power_settings_new_rounded;
+    final connecting = busy && !connected;
+    Widget button(Color color, double t) {
+      // Rings breathe while connecting; still otherwise.
+      final pulse = connecting ? (1 - (2 * t - 1).abs()) : 0.0;
+      Widget ring(double size, double alpha) => Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: color.withValues(alpha: alpha),
+        ),
+      );
+      return SizedBox(
+        width: 210,
+        height: 210,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            ring(184 + 26 * pulse, 0.10),
+            ring(164 + 10 * pulse, 0.18),
+            SizedBox(
+              width: 140,
+              height: 140,
+              child: FilledButton(
+                onPressed: _connect,
+                style: FilledButton.styleFrom(
+                  backgroundColor: color,
+                  foregroundColor: Palette.background,
+                  shape: const CircleBorder(),
+                  padding: EdgeInsets.zero,
+                  elevation: 6,
+                ),
+                child: ExcludeSemantics(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        _paused
+                            ? Icons.pause_rounded
+                            : connected
+                            ? Icons.shield_rounded
+                            : connecting
+                            ? Icons.close_rounded
+                            : Icons.power_settings_new_rounded,
+                        size: 52,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        _paused
+                            ? 'Paused'
+                            : connected
+                            ? 'Connected'
+                            : connecting
+                            ? 'Cancel'
+                            : 'Connect',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Semantics(
-      label: connected
+      button: true,
+      label: _paused
+          ? 'Paused, the VPN is off'
+          : connected
           ? 'Connected'
-          : busy
+          : connecting
           ? 'Connecting, tap to cancel'
           : 'Connect',
-      // Square toggle button filled with the status color; while connecting it drifts through light colors.
-      child: SizedBox(
-        height: _actionHeight,
-        child: busy && !connected
-            ? _Loop(
-                period: const Duration(seconds: 4),
-                builder: (t) => _squareButton(
-                  _lightColorAt(t),
-                  Icons.close_rounded,
-                  'Cancel',
-                ),
-              )
-            : _squareButton(
-                _statusColor,
-                icon,
-                connected ? 'Connected' : 'Connect',
-              ),
+      child: connecting
+          ? _Loop(
+              period: const Duration(seconds: 4),
+              builder: (t) => button(_lightColorAt(t), (t * 2) % 1),
+            )
+          : button(_paused ? orange : _statusColor, 0),
+    );
+  }
+
+  // Small pill under the button: a colored dot and what is happening now.
+  Widget _statusPill() {
+    // Paused means the VPN is off: it must never look connected.
+    final color = _paused ? orange : _statusColor;
+    final text = _paused
+        ? 'Paused, VPN is off'
+        : _statusColor == seaGreen
+        ? 'Connected'
+        : _status;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              text,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: _ink(color), fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
       ),
     );
   }
+
+  // Only while connecting: give up on the protocol being tried and move to the next one.
+  Widget _nextButton() => FilledButton.tonalIcon(
+    key: const Key('nextProtocol'),
+    onPressed: _nextProtocol,
+    icon: const Icon(Icons.skip_next_rounded),
+    label: const Text('Skip to next protocol'),
+  );
 
   // Which route is used: the one running now, else the saved choice.
   Widget _routeLine() {
@@ -1748,6 +1804,7 @@ class _HomePageState extends State<HomePage> {
         ? formatExitFlag(_exitInfo!)
         : null;
     return Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
         Icon(Icons.bolt_rounded, size: 20, color: _ink(Palette.accent)),
         const SizedBox(width: 8),
@@ -1762,19 +1819,6 @@ class _HomePageState extends State<HomePage> {
       ],
     );
   }
-
-  // Round button: forget learned speeds and the saved order, go back to Auto, then connect.
-  Widget _resetConnectButton(bool busy) => _tonalAction(
-    key: const Key('resetOrderConnect'),
-    tooltip: 'Reset order and connect',
-    icon: Icons.restart_alt_rounded,
-    label: 'Reset',
-    background: Theme.of(context).brightness == Brightness.dark
-        ? Palette.resetBg
-        : Theme.of(context).colorScheme.primaryContainer,
-    foreground: _ink(Palette.accent),
-    onPressed: busy ? null : _resetOrderAndConnect,
-  );
 
   Future<void> _resetOrderAndConnect() async {
     setState(() {
@@ -1883,100 +1927,88 @@ class _HomePageState extends State<HomePage> {
   }
 
   // Ping, success rate, average connect time and tries for the connected protocol; each value colored by meaning.
+  // One card: Ping, and the live download/upload in VPN mode; this protocol's history on one quiet line.
   Widget _statCards() {
     final muted = _ink(Palette.secondaryText);
     final st = _connectedStat;
     final tested = _delay.isNotEmpty && _delay != 'not tested';
-    final rate = st == null || st.tries == 0 ? null : st.ok * 100 ~/ st.tries;
-    final avg = st == null || st.ok == 0 ? null : st.avgMs / 1000;
-    Widget card(String label, String value, Color color) => Expanded(
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-          child: Column(
-            children: [
-              Text(label, style: TextStyle(fontSize: 11, color: muted)),
-              const SizedBox(height: 4),
-              FittedBox(
-                child: Text(
-                  value,
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: _ink(color),
-                  ),
-                ),
+    Widget cell(String label, String value, Color color) => Expanded(
+      child: Column(
+        children: [
+          Text(label, style: TextStyle(fontSize: 12, color: muted)),
+          const SizedBox(height: 4),
+          FittedBox(
+            child: Text(
+              value,
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w700,
+                color: _ink(color),
               ),
-            ],
+            ),
           ),
-        ),
+        ],
       ),
     );
-    const gap = SizedBox(width: 8);
-    final stats = Row(
-      key: const Key('connectedStats'),
-      children: [
-        card(
-          'Ping',
-          tested ? _delay : 'not tested',
-          tested ? _pingColor(_delay) : Palette.secondaryText,
-        ),
-        gap,
-        card(
-          'Success',
-          rate == null ? '-' : '$rate%',
-          rate == null
-              ? Palette.secondaryText
-              : rate >= 60
-              ? Palette.connected
-              : rate >= 30
-              ? Palette.connecting
-              : Palette.disconnected,
-        ),
-        gap,
-        card(
-          'Avg connect',
-          avg == null ? '-' : '${avg.toStringAsFixed(1)}s',
-          avg == null
-              ? Palette.secondaryText
-              : avg < 5
-              ? Palette.connected
-              : avg < 15
-              ? Palette.connecting
-              : Palette.disconnected,
-        ),
-        gap,
-        card(
-          'Tries',
-          st == null ? '-' : '${st.ok}/${st.tries}',
-          Palette.accent,
-        ),
-      ],
+    final divider = VerticalDivider(
+      width: 24,
+      color: Theme.of(context).dividerColor,
     );
-    if (!_vpn || _rxBps == null) return stats;
-    return Column(
-      children: [
-        stats,
-        Row(
-          key: const Key('trafficStats'),
+    return Card(
+      key: const Key('connectedStats'),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+        child: Column(
           children: [
-            card('Download', _rate(_rxBps), Palette.connected),
-            gap,
-            card('Upload', _rate(_txBps), Palette.accent),
+            IntrinsicHeight(
+              child: Row(
+                children: [
+                  cell(
+                    'Ping',
+                    tested ? _delay : '-',
+                    tested ? _pingColor(_delay) : Palette.secondaryText,
+                  ),
+                  if (_vpn) ...[
+                    divider,
+                    cell('Download', _rate(_rxBps), Palette.connected),
+                    divider,
+                    cell('Upload', _rate(_txBps), Palette.accent),
+                  ],
+                ],
+              ),
+            ),
+            if (st != null && st.tries > 0) ...[
+              const SizedBox(height: 10),
+              Text(
+                '${st.ok * 100 ~/ st.tries}% success · '
+                '${st.ok == 0 ? '-' : '${(st.avgMs / 1000).toStringAsFixed(1)}s'} avg · '
+                '${st.ok}/${st.tries} tries',
+                style: TextStyle(fontSize: 12, color: muted),
+              ),
+            ],
           ],
         ),
-      ],
+      ),
     );
   }
 
   Widget _connectedActions() {
-    Widget action(Key key, IconData icon, String label, VoidCallback onTap) =>
+    Widget action(Key key, IconData icon, String label, VoidCallback? onTap) =>
         Expanded(
-          child: OutlinedButton.icon(
-            key: key,
-            onPressed: onTap,
-            icon: Icon(icon, size: 18),
-            label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+          child: SizedBox(
+            height: 44,
+            child: FilledButton.tonalIcon(
+              key: key,
+              onPressed: onTap,
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              icon: Icon(icon, size: 18),
+              label: FittedBox(child: Text(label, maxLines: 1)),
+            ),
           ),
         );
     const gap = SizedBox(width: 8);
@@ -1993,57 +2025,53 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
         gap,
-        action(const Key('newScan'), Icons.radar_rounded, 'New scan', _newScan),
+        action(
+          const Key('newScan'),
+          Icons.radar_rounded,
+          'Rescan',
+          _paused ? null : _newScan,
+        ),
       ],
     );
   }
 
-  Widget _quickSettings() => Card(
-    child: Padding(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            'Quick Settings',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-          ),
-          const SizedBox(height: 8),
-          SwitchListTile(
-            secondary: Icon(Icons.bolt_outlined, color: _ink(Palette.accent)),
-            title: const Text('Auto-Connect on Startup'),
-            value: _autoConnect,
-            onChanged: (v) {
-              setState(() => _autoConnect = v);
-              _saveSettings();
-            },
-          ),
-          // Android, not the app, can block traffic while the VPN is down, so this opens its setting.
-          ListTile(
-            leading: Icon(Icons.block_rounded, color: _ink(red)),
-            title: const Text('Kill Switch'),
-            subtitle: const Text(
-              'Turn on "Always-on VPN" and "Block connections without VPN"',
-            ),
-            trailing: const Icon(Icons.open_in_new_rounded, size: 20),
-            onTap: Aether.vpnSettings,
-          ),
-          ListTile(
-            leading: const Icon(Icons.battery_saver_rounded),
-            title: const Text('Background running'),
-            subtitle: const Text(
-              'Step-by-step guide for your phone to keep the VPN running with the screen off',
-            ),
-            trailing: const Icon(Icons.chevron_right_rounded),
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const BatteryGuidePage()),
-            ),
-          ),
-        ],
+  // Startup and background options; kept in Settings so Home holds only the connection.
+  List<Widget> _startupTiles() => [
+    SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      secondary: Icon(Icons.bolt_outlined, color: _ink(Palette.accent)),
+      title: const Text('Auto-Connect on Startup'),
+      value: _autoConnect,
+      onChanged: (v) {
+        setState(() => _autoConnect = v);
+        _saveSettings();
+      },
+    ),
+    // Android, not the app, can block traffic while the VPN is down, so this opens its setting.
+    ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: Icon(Icons.block_rounded, color: _ink(red)),
+      title: const Text('Kill Switch'),
+      subtitle: const Text(
+        'Turn on "Always-on VPN" and "Block connections without VPN"',
+      ),
+      trailing: const Icon(Icons.open_in_new_rounded, size: 20),
+      onTap: Aether.vpnSettings,
+    ),
+    ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: const Icon(Icons.battery_saver_rounded),
+      title: const Text('Background running'),
+      subtitle: const Text(
+        'Step-by-step guide for your phone to keep the VPN running with the screen off',
+      ),
+      trailing: const Icon(Icons.chevron_right_rounded),
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => const BatteryGuidePage()),
       ),
     ),
-  );
+  ];
 
   // What the current connect is doing, step by step, so a slow route does not look stuck.
   Widget _stepsCard(bool busy) => Card(
@@ -2382,6 +2410,19 @@ class _HomePageState extends State<HomePage> {
                 enabled: !busy,
                 onTap: _showAutoOrder,
               ),
+              ListTile(
+                key: const Key('resetOrderConnect'),
+                leading: const Icon(Icons.restart_alt_rounded),
+                title: const Text('Reset order and connect'),
+                subtitle: const Text(
+                  'Forget learned speeds and the saved order, then connect with Auto',
+                ),
+                enabled: !busy,
+                onTap: () {
+                  Navigator.pop(context);
+                  _resetOrderAndConnect();
+                },
+              ),
               const SizedBox(height: 16),
               const Text('Server search'),
               const SizedBox(height: 8),
@@ -2492,6 +2533,11 @@ class _HomePageState extends State<HomePage> {
                 ),
               ],
             ],
+          ),
+          group(
+            'Startup & background',
+            'Auto-connect ${_autoConnect ? 'on' : 'off'} · Kill switch · Battery',
+            _startupTiles(),
           ),
           group(
             'Apps & sharing',

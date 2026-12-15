@@ -265,12 +265,8 @@ void main() {
       File('${dir.path}/settings.txt').readAsStringSync(),
       contains('RealDelayTest=1'),
     );
-    expect(
-      tester
-          .widget<FilledButton>(find.byKey(const Key('nextProtocol')))
-          .onPressed,
-      isNull,
-    );
+    // Skip appears only while a protocol is being tried.
+    expect(find.byKey(const Key('nextProtocol')), findsNothing);
     await tester.enterText(field, '45');
     await tester.pump();
     expect(
@@ -314,7 +310,7 @@ void main() {
       expect(find.bySemanticsLabel('Connect'), findsOneWidget);
       expect(find.text('Auto - fastest route'), findsOneWidget);
       expect(find.text('You are not protected'), findsNothing);
-      expect(find.byKey(const Key('resetOrderConnect')), findsOneWidget);
+      expect(find.byKey(const Key('resetOrderConnect')), findsNothing);
       expect(find.byKey(const Key('connectionProtocol')), findsOneWidget);
       expect(find.text('Waiting for logs...'), findsNothing);
       expect(tester.takeException(), isNull);
@@ -330,6 +326,8 @@ void main() {
         scrollable: find.byType(Scrollable).first,
       );
       expect(find.text('Auto order'), findsOneWidget);
+      // Reset lives beside Auto order now that Home has one button.
+      expect(find.byKey(const Key('resetOrderConnect')), findsOneWidget);
       await tester.scrollUntilVisible(
         find.text('Waiting for logs...'),
         200,

@@ -162,4 +162,26 @@ void statsTests() {
       2,
     );
   });
+
+  test('a connection without internet counts as one failure, not a success', () {
+    final stat = ProtocolStat(ok: 2, totalMs: 4000, lastOk: 100);
+    stat.recordOk(4);
+    expect((stat.ok, stat.fail), (3, 0));
+    stat.turnOkIntoFail(4);
+    expect((stat.ok, stat.fail, stat.totalMs, stat.lastOk), (2, 1, 4000, 100));
+    stat.recordOk(4);
+    stat.turnOkIntoFail(4);
+    expect(stat.consecutiveFailures, 2);
+
+    // Never worked: it sinks below protocols that did, however fast its local proxy opened.
+    final dead = ProtocolStat()..recordOk(4);
+    dead.turnOkIntoFail(4);
+    expect(
+      Aether.sortByStats(
+        [1, 20],
+        {1: dead, 20: ProtocolStat(ok: 3, fail: 1, totalMs: 14620)},
+      ),
+      [20, 1],
+    );
+  });
 }

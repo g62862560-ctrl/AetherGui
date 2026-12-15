@@ -7,10 +7,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Bundle
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
@@ -27,10 +31,13 @@ class MainActivity : FlutterActivity() {
     private var pendingStop: MethodChannel.Result? = null
     private var channel: MethodChannel? = null
     private var receiverRegistered = false
-    // This app is excluded from its own VPN, so its default network is the real Wi-Fi or mobile one.
+    // The real Wi-Fi or mobile network. Android reports our own VPN as this app's default network even though
+    // the app is excluded from it, so counting VPNs here would restart the session each time the TUN opens.
     private var lastNetwork: Network? = null
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+            val capabilities = getSystemService(ConnectivityManager::class.java).getNetworkCapabilities(network)
+            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
             val previous = lastNetwork
             lastNetwork = network
             if (previous != null && previous != network) runOnUiThread { channel?.invokeMethod("networkChanged", null) }
@@ -90,7 +97,15 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "aether").also { methodChannel ->
             if (!networkWatched) networkWatched = try {
-                getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkCallback)
+                val manager = getSystemService(ConnectivityManager::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    // A NetworkRequest excludes VPNs by default, so Wi-Fi/mobile switches still show under our TUN.
+                    val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
+                    manager.registerBestMatchingNetworkCallback(request, networkCallback, Handler(Looper.getMainLooper()))
+                } else {
+                    // shortcut: a switch under an active VPN can go unseen on Android 10-11; upgrade when minSdk is 31
+                    manager.registerDefaultNetworkCallback(networkCallback)
+                }
                 true
             } catch (e: Exception) {
                 Log.w("MainActivity", "network watcher unavailable: ${e.message}")

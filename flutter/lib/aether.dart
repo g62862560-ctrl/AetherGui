@@ -50,6 +50,33 @@ class ProtocolStat {
     return Duration(seconds: (seconds - elapsed).clamp(0, seconds));
   }
 
+  void recordOk(int ms, {DateTime? now}) {
+    _previousOk = lastOk;
+    _previousFailures = consecutiveFailures;
+    ok++;
+    totalMs += ms;
+    lastOk = (now ?? DateTime.now()).millisecondsSinceEpoch ~/ 1000;
+    consecutiveFailures = 0;
+    lastFailure = 0;
+  }
+
+  void recordFail({DateTime? now}) {
+    fail++;
+    consecutiveFailures++;
+    lastFailure = (now ?? DateTime.now()).millisecondsSinceEpoch ~/ 1000;
+  }
+
+  // The success just recorded carried no internet: count that same try as a failure.
+  void turnOkIntoFail(int ms, {DateTime? now}) {
+    ok--;
+    totalMs -= ms;
+    lastOk = _previousOk;
+    consecutiveFailures = _previousFailures;
+    recordFail(now: now);
+  }
+
+  int _previousOk = 0, _previousFailures = 0;
+
   int get tries => ok + fail;
   int get avgMs => ok == 0 ? 0 : totalMs ~/ ok;
 
