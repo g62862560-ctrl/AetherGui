@@ -197,6 +197,25 @@ static class Checks
         Check(Aether.CreateStartInfo(Aether.Presets[0], new CoreOptions()).Environment["AETHER_QUICK_RECONNECT"] == "1"
             && Aether.CreateStartInfo(Aether.Presets[0], new CoreOptions(), freshScan: true).Environment["AETHER_QUICK_RECONNECT"] == "0",
             "A fresh scan skips the remembered gateways");
+        Check(new[] { "aether.toml", "aether-masque.toml", "aether-masque-gool.toml" }.All(n => !Aether.IsCacheEntry(n))
+            && new[] { "aether-lastconn.toml", "aether-masque-lastconn.toml", "aether-tor", "aether-psiphon" }.All(Aether.IsCacheEntry)
+            && Aether.IsIdentityFile("aether-masque.toml") && !Aether.IsIdentityFile("aether-lastconn.toml"),
+            "Clearing the cache never deletes a WARP identity");
+        {
+            var retried = new List<int>();
+            var loop = new ConnectionService();
+            loop.RunAsync(-1, (preset, ct) =>
+            {
+                retried.Add(Array.IndexOf(Aether.Presets, preset));
+                if (retried.Count == 1) loop.Retry = preset;
+                else loop.Disconnect();
+                return Task.CompletedTask;
+            }, _ => Task.FromResult(true), () => [Aether.Presets[0], Aether.Presets[1]], _ => { })
+                .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            Check(retried.SequenceEqual(new[] { 0, 0 }), "A network change or new scan retries the same protocol");
+        }
+        Check(Aether.IsSlowRoute(Aether.Presets.First(p => p.Args.Contains("--psiphon")))
+            && !Aether.IsSlowRoute(Aether.Presets[0]), "Psiphon and Tor routes get the patient monitor");
         {
             int Index(string name) => Array.FindIndex(Aether.Presets, p => p.Name == name);
             Check(Enumerable.Range(0, 20).All(_ => Aether.AutoOrder(new Dictionary<int, int>())[0].Name == "MASQUE HTTP/2 → Psiphon"),
@@ -380,7 +399,7 @@ static class Checks
         {
             using var main = new Form1();
             var cards = All(main).OfType<TableLayoutPanel>().Single(t => t.AccessibleName == "Connected protocol stats");
-            Check(!cards.Visible && cards.Controls.Count == 4, "Four stat cards, hidden until connected");
+            Check(!cards.Visible && cards.Controls.OfType<TableLayoutPanel>().Count() == 4 && cards.Controls.OfType<Button>().Count() == 2, "Four stat cards and the Ping and New scan buttons, hidden until connected");
             var dir = Environment.GetEnvironmentVariable("AETHER_SHOT_DIR");
             if (dir is not null)
             {

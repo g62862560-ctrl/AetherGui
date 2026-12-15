@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Linq;
+using System.Net.NetworkInformation;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
@@ -15,6 +16,10 @@ public partial class Form1 : Form
     private Task? _mixedProxy;
     private bool _connected;
     private int _droppedPreset = -1; // its last session dropped, so its next attempt scans fresh
+    // "network" or "rescan": the connected session's monitor stops and the same protocol starts again, scanning fresh.
+    private volatile string? _restart;
+    private volatile bool _networkDirty; // set by Windows on any address change; checked against the saved signature
+    private string? _lastReason; // why the last connection ended, shown under the buttons
     private bool _tunPrompting;
     private CoreOptions _coreOptions = new();
     private int[] _protocolIndexes = [-1, .. Aether.MenuPresetIndexes];
@@ -48,6 +53,7 @@ public partial class Form1 : Form
             }
             else chkTun.AccessibleDescription = "Needs administrator: Aether asks for elevation and reconnects when you turn this on.";
             chkPsiphon.Checked = key?.GetValue("RunPsiphon") is not 0; // on unless turned off, as before this option
+            chkShareLan.Checked = key?.GetValue("ShareLan") is 1;
             chkShowLog.Checked = key?.GetValue("ShowActivity") is not 0; // on unless turned off
             savedProtocol = key?.GetValue("Protocol") is int i && i >= 0 && i <= Aether.Presets.Length ? i : 0;
             _stats = Aether.ParseStats(key?.GetValue("Stats") as string);
@@ -102,6 +108,30 @@ public partial class Form1 : Form
                 catch (OperationCanceledException) { }
             }
         };
+        chkShareLan.Click += (_, _) =>
+        {
+            if (!chkShareLan.Checked && MessageBox.Show(this,
+                    "Other devices on the same network will be able to use this PC's proxy. It has no password: anyone on " +
+                    "that network can use it.\n\nTurn on sharing? It applies on the next connection.",
+                    "Share proxy", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            chkShareLan.Checked = !chkShareLan.Checked;
+            SaveSetting("ShareLan", chkShareLan.Checked);
+            if (chkShareLan.Checked) Log("LAN sharing on: " + LanProxyText() + " (from the next connection).");
+        };
+        btnClearCache.Click += (_, _) =>
+        {
+            if (_connection.IsRunning) { Log("Disconnect before clearing the cache."); return; }
+            Log($"Cleared {Aether.DeleteEntries(Aether.IsCacheEntry)} saved gateway/cache entries.");
+        };
+        btnResetIdentity.Click += (_, _) =>
+        {
+            if (_connection.IsRunning) { Log("Disconnect before resetting the WARP identity."); return; }
+            if (MessageBox.Show(this, "This deletes the WARP accounts stored beside the app. A new one is registered on the next " +
+                    "connect. A Zero Trust team sign-in must be done again. This cannot be undone.\n\nReset the WARP identity?",
+                    "Reset WARP identity", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            Log($"Deleted {Aether.DeleteEntries(Aether.IsIdentityFile)} WARP identity file(s).");
+        };
+        NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         chkPsiphon.CheckedChanged += (_, _) =>
         {
             SaveSetting("RunPsiphon", chkPsiphon.Checked);
@@ -138,7 +168,7 @@ public partial class Form1 : Form
             if (chkStartup.Checked && !_connection.IsRunning && btnConnect.Enabled) btnConnect_Click(null, EventArgs.Empty); // not while a core update installs
         };
         _buttonTimer.Tick += (_, _) => btnConnect.BackColor = LightColorAt(_buttonClock.Elapsed.TotalSeconds / 4);
-        FormClosing += (_, _) => { _buttonTimer.Dispose(); _connection.Disconnect(); TunMode.Disable(); KillProcess(); Psiphon.Kill(); SystemProxy.Disable(); };
+        FormClosing += (_, _) => { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; _buttonTimer.Dispose(); _connection.Disconnect(); TunMode.Disable(); KillProcess(); Psiphon.Kill(); SystemProxy.Disable(); };
     }
 
     private static readonly Bitmap PsiphonIcon = new(typeof(Form1).Assembly.GetManifestResourceStream("psiphon.png")!);
@@ -180,7 +210,7 @@ public partial class Form1 : Form
         if (_connection.IsRunning) { _connection.Disconnect(); return; }
         btnConnect.Text = "■\nDisconnect";
         btnConnect.AccessibleName = "Disconnect";
-        btnCoreSettings.Enabled = btnReset.Enabled = cboProtocol.Enabled = cboScan.Enabled = numTrySeconds.Enabled = chkRealDelayTest.Enabled = btnUpdates.Enabled = false;
+        btnCoreSettings.Enabled = btnReset.Enabled = cboProtocol.Enabled = cboScan.Enabled = numTrySeconds.Enabled = chkRealDelayTest.Enabled = btnUpdates.Enabled = btnClearCache.Enabled = btnResetIdentity.Enabled = chkShareLan.Enabled = false;
         btnNextProtocol.Enabled = true;
         btnCoreInput.Enabled = true;
         var chosen = _protocolIndexes[cboProtocol.SelectedIndex];
@@ -212,9 +242,10 @@ public partial class Form1 : Form
             {
                 SetStatus("Disconnected", Palette.Disconnected);
                 statCards.Visible = exitPanel.Visible = false;
+                ShowLastReason();
                 _exitInfo = null;
                 UpdateProxyInfo();
-                btnCoreSettings.Enabled = btnReset.Enabled = cboProtocol.Enabled = cboScan.Enabled = numTrySeconds.Enabled = chkRealDelayTest.Enabled = btnUpdates.Enabled = true;
+                btnCoreSettings.Enabled = btnReset.Enabled = cboProtocol.Enabled = cboScan.Enabled = numTrySeconds.Enabled = chkRealDelayTest.Enabled = btnUpdates.Enabled = btnClearCache.Enabled = btnResetIdentity.Enabled = chkShareLan.Enabled = true;
                 btnNextProtocol.Enabled = btnCoreInput.Enabled = false;
                 btnConnect.Enabled = true;
                 btnConnect.Text = "▶\nConnect";
@@ -238,12 +269,66 @@ public partial class Form1 : Form
 
     private void btnNextProtocol_Click(object? sender, EventArgs e) => _connection.Next();
 
+    private void OnNetworkAddressChanged(object? sender, EventArgs e) => _networkDirty = true;
+
+    private string LanProxyText() => Aether.LanAddresses() is { Count: > 0 } ips
+        ? string.Join(", ", ips.Select(ip => $"{ip}:{Aether.ProxyPort}")) + " (HTTP + SOCKS5)"
+        : "no local network address found";
+
+    private void ShowLastReason()
+    {
+        lblLastReason.Text = _lastReason is null ? "" : $"Last disconnect: {_lastReason}";
+        lblLastReason.Visible = _lastReason is not null && !_connected;
+    }
+
+    private async Task PingTestAsync()
+    {
+        if (!_connected || _connection.AttemptToken is not { } ct) return;
+        SetStat(statPing, "testing", Palette.MutedText);
+        try
+        {
+            var ms = await Aether.PingAsync(ct, slow: true);
+            SetStat(statPing, ms is null ? "timeout" : $"{ms} ms", PingColor(ms));
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private void NewScan()
+    {
+        if (!_connected) return;
+        _restart = "rescan";
+        Log("New scan requested.", Palette.Connecting);
+    }
+
+    // Offline: wait instead of spending protocols on a network that is not there.
+    private async Task WaitForNetworkAsync(CancellationToken ct)
+    {
+        if (Aether.NetworkSignature().Length != 0) return;
+        SetStatus("Waiting for network", Palette.Connecting);
+        Log("No network; waiting for it to come back...", Palette.Connecting);
+        while (Aether.NetworkSignature().Length == 0) await Task.Delay(2000, ct);
+    }
+
+    // True once the physical network differs from the one the session connected on.
+    private bool NetworkChanged(string connectedOn)
+    {
+        if (!_networkDirty) return false;
+        _networkDirty = false;
+        var now = Aether.NetworkSignature();
+        return now.Length != 0 && now != connectedOn;
+    }
+
     private async Task<bool> PrepareConnectionAsync(CancellationToken ct)
     {
         SetStatus("Downloading aether...", Palette.Connecting);
         if (!await Aether.EnsureInstalledAsync(Log, ct)) return false;
         ct.ThrowIfCancellationRequested();
-        try { _mixedProxy = MixedProxy.Start(Aether.ProxyPort, ct); return true; }
+        try
+        {
+            _mixedProxy = MixedProxy.Start(Aether.ProxyPort, ct, chkShareLan.Checked);
+            if (chkShareLan.Checked) Log("Sharing the proxy on the local network: " + LanProxyText() + ". It has no password.", Palette.Connecting);
+            return true;
+        }
         catch (System.Net.Sockets.SocketException)
         {
             Log($"Port {Aether.ProxyPort} is in use. Pick another in Core settings.");
@@ -255,6 +340,7 @@ public partial class Form1 : Form
     private async Task ConnectAndMonitorAsync(Preset p, string scan, int startupSeconds, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        await WaitForNetworkAsync(ct);
         Log($"Trying {p.Name}...");
         SetStatus($"Connecting: {p.Name}", Palette.Connecting);
         exitPanel.Visible = false;
@@ -296,6 +382,7 @@ public partial class Form1 : Form
         RefreshProtocolMenu(Aether.SortByStats(_protocolIndexes.Skip(1), _stats));
         if (!connected)
         {
+            if (Aether.NetworkSignature().Length == 0) _connection.Retry = p; // the network went away, not this protocol
             Log(proc.HasExited ? $"{p.Name}: process exited." : $"{p.Name}: no internet, switching.");
             KillProcess();
             return;
@@ -307,6 +394,12 @@ public partial class Form1 : Form
         ct.ThrowIfCancellationRequested();
         _connected = true;
         _droppedPreset = -1;
+        _restart = null;
+        _lastReason = null;
+        ShowLastReason();
+        var network = Aether.NetworkSignature();
+        _networkDirty = false;
+        var slow = Aether.IsSlowRoute(p);
         SetStatus($"Connected: {p.Name}", Palette.Connected);
         var (verdict, verdictColor) = CoreSettingsForm.Verdict(_stats[index]);
         var st = _stats[index];
@@ -329,6 +422,8 @@ public partial class Form1 : Form
             while (!proc.HasExited)
             {
                 await Task.Delay(1000, ct);
+                if (NetworkChanged(network)) _restart = "network";
+                if (_restart is not null) break;
                 if (!dropped) continue;
                 // The core reconnects on its own, but a Psiphon exit may never print "ready" again,
                 // so only a passing light check proves the tunnel is back.
@@ -336,11 +431,15 @@ public partial class Form1 : Form
                 Log($"{p.Name}: tunnel dropped; waiting for the core to reconnect...", Palette.Connecting);
                 var deadline = DateTime.UtcNow.AddSeconds(60);
                 var back = false;
-                while (!back && !proc.HasExited && DateTime.UtcNow < deadline)
+                while (!back && _restart is null && !proc.HasExited && DateTime.UtcNow < deadline)
                 {
                     await Task.Delay(5000, ct);
-                    back = await Aether.PingAsync(ct) is not null;
+                    if (NetworkChanged(network)) { _restart = "network"; break; }
+                    // Offline time does not count: the core cannot reconnect without a network.
+                    if (Aether.NetworkSignature().Length == 0) { deadline = DateTime.UtcNow.AddSeconds(60); continue; }
+                    back = await Aether.PingAsync(ct, slow) is not null;
                 }
+                if (_restart is not null) break;
                 if (!back) break;
                 dropped = false;
                 SetStatus($"Connected: {p.Name}", Palette.Connected);
@@ -349,19 +448,38 @@ public partial class Form1 : Form
         }
         else
         {
-            for (int fails = 0; fails < 2;)
+            // Slow routes (Psiphon, Tor) get more patience: more failures and a longer timeout before a drop.
+            for (int fails = 0; fails < (slow ? 5 : 2);)
             {
                 UpdateProxyInfo();
                 SetStat(statPing, ms is null ? "timeout" : $"{ms} ms", PingColor(ms));
-                await Task.Delay(5000, ct);
-                if (proc.HasExited) break;
-                ms = await Aether.PingAsync(ct);
-                fails = ms is null ? fails + 1 : 0;
+                for (var i = 0; i < (slow ? 8 : 5) && _restart is null; i++)
+                {
+                    await Task.Delay(1000, ct);
+                    if (NetworkChanged(network)) _restart = "network";
+                }
+                if (proc.HasExited || _restart is not null) break;
+                ms = await Aether.PingAsync(ct, slow);
+                // A failure while offline is the network's, not the tunnel's.
+                fails = ms is null && Aether.NetworkSignature().Length != 0 ? fails + 1 : 0;
             }
         }
         _droppedPreset = presetIndex;
-        Log($"{p.Name}: connection lost, switching.");
+        if (_restart is { } restart)
+        {
+            _restart = null;
+            _connection.Retry = p;
+            if (restart == "network") _lastReason = "The network changed";
+            Log($"{p.Name}: {(restart == "network" ? "network changed" : "new scan")}; reconnecting with a fresh scan.", Palette.Connecting);
+        }
+        else
+        {
+            _lastReason = proc.HasExited ? "The core stopped"
+                : realDelayTest ? "The delay test failed repeatedly" : "The tunnel dropped and did not come back";
+            Log($"{p.Name}: connection lost, switching.");
+        }
         KillProcess();
+        ShowLastReason();
     }
 
     private bool _psiphonStarting;
@@ -553,6 +671,7 @@ public partial class Form1 : Form
         Log($"System proxy: {SystemProxy.Status()}", info);
         Log($"TUN mode: {(chkTun.Checked ? "on" : "off")}{(TunMode.Available ? "" : " (tun2socks missing)")}{(TunMode.IsAdmin ? "" : " (not admin)")}", info);
         Log($"Proxy {Aether.ProxyPort} (HTTP + SOCKS5, system proxy) | core: SOCKS5 {Aether.SocksPort}, HTTP {Aether.CoreHttpPort}", info);
+        Log($"LAN sharing: {(chkShareLan.Checked ? LanProxyText() : "off")}", info);
         Log($"aether.exe: {(_process is { HasExited: false } ? "running" : "stopped")} | {lblStatus.Text.TrimStart('●', ' ')} | Local proxy: 127.0.0.1:{Aether.ProxyPort} (HTTP + SOCKS5)", info);
         Log("Presets: " + string.Join(", ", Aether.Presets.Select(p => p.Name)), info);
         Log("Cleanup: form close, --watchdog copy, hidden PowerShell guard, reset on startup.", info);

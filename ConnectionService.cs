@@ -9,6 +9,8 @@ internal sealed class ConnectionService
 
     public bool IsRunning => _session is not null;
     public CancellationToken? AttemptToken => _attempt?.Token;
+    // Set by the connect callback to run this preset again right away (network change, new scan, ...).
+    public Preset? Retry { get; set; }
 
     public void Disconnect() => _session?.Cancel();
 
@@ -44,6 +46,7 @@ internal sealed class ConnectionService
                 {
                     if (_nextRequested) attempt.Cancel();
                     await connect(preset, attempt.Token);
+                    if (Retry is { } retry) untried = new Queue<Preset>([retry, .. untried]);
                     await Task.Delay(1000, attempt.Token);
                 }
                 catch (OperationCanceledException) when (_nextRequested && !ct.IsCancellationRequested)
@@ -55,6 +58,7 @@ internal sealed class ConnectionService
                 {
                     _attempt = null;
                     _nextRequested = false;
+                    Retry = null;
                     attempt.Cancel(); // end any auxiliary work before starting another preset
                 }
             }

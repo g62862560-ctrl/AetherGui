@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -270,6 +271,68 @@ static class Aether
     // A real request through aether's SOCKS5 proxy measures the real delay.
     private static readonly HttpClient Http = new(new SocketsHttpHandler { Proxy = new WebProxy($"socks5://127.0.0.1:{SocksPort}") })
     { Timeout = TimeSpan.FromSeconds(3) };
+    // Psiphon and Tor answer slowly and often stall one new request while the rest of the traffic flows.
+    private static readonly HttpClient SlowHttp = new(new SocketsHttpHandler { Proxy = new WebProxy($"socks5://127.0.0.1:{SocksPort}") })
+    { Timeout = TimeSpan.FromSeconds(15) };
+
+    public static bool IsSlowRoute(Preset p) => p.Args.Contains("--psiphon") || p.Args.Contains("--tor");
+
+    // What the core saved for one network (gateways that answered there) and the Tor/Psiphon caches.
+    // Identity files (*.toml without -lastconn) hold private keys and are never touched here.
+    public static bool IsCacheEntry(string name) =>
+        name.EndsWith("-lastconn.toml") || name.EndsWith("-tor") || name.EndsWith("-psiphon");
+
+    // WARP identities: *.toml that are not the lastconn cache.
+    public static bool IsIdentityFile(string name) => name.EndsWith(".toml") && !name.EndsWith("-lastconn.toml");
+
+    public static int DeleteEntries(Func<string, bool> match)
+    {
+        var n = 0;
+        foreach (var path in Directory.EnumerateFileSystemEntries(Dir).Where(e => match(Path.GetFileName(e))).ToList())
+        {
+            try
+            {
+                if (Directory.Exists(path)) Directory.Delete(path, true); else File.Delete(path);
+                n++;
+            }
+            catch (Exception) { } // in use or gone; the rest still go
+        }
+        return n;
+    }
+
+    // The physical networks with a gateway (Wi-Fi, Ethernet, phone tether); TUN mode's own adapter and other tunnels
+    // are left out. Empty means offline. A different value means the network changed.
+    public static string NetworkSignature()
+    {
+        try
+        {
+            return string.Join(";", NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == OperationalStatus.Up
+                    && n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                    && !n.Description.Contains("wintun", StringComparison.OrdinalIgnoreCase)
+                    && !n.Name.Contains("aether", StringComparison.OrdinalIgnoreCase))
+                .SelectMany(n => n.GetIPProperties().GatewayAddresses
+                    .Where(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any))
+                    .Select(g => $"{n.Id}:{g.Address}"))
+                .Order());
+        }
+        catch (NetworkInformationException) { return "?"; }
+    }
+
+    // This PC's addresses other devices on the network can reach.
+    public static List<string> LanAddresses()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback
+                    && n.GetIPProperties().GatewayAddresses.Count > 0)
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+                .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
+                .Select(a => a.Address.ToString()).ToList();
+        }
+        catch (NetworkInformationException) { return []; }
+    }
 
     public const string GuiRepo = "g62862560-ctrl/AetherGui";
     // Reviewed core release, never /latest/. Keep in step with flutter/fetch_aether.sh: update version and checksum together.
@@ -557,7 +620,7 @@ static class Aether
     // Embedded flag image for a country the selector ships; null for others (the display falls back to text).
     public static Image? CountryFlag(string code) => Psiphon.Countries.FirstOrDefault(c => c.Code == code)?.Flag;
 
-    public static Task<int?> PingAsync(CancellationToken ct) => PingAsync(Http, TestUrl, ct);
+    public static Task<int?> PingAsync(CancellationToken ct, bool slow = false) => PingAsync(slow ? SlowHttp : Http, TestUrl, ct);
 
     internal static async Task<int?> PingAsync(HttpClient client, string url, CancellationToken ct)
     {

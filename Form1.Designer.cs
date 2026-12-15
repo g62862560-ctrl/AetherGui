@@ -53,6 +53,9 @@ partial class Form1
     private Label lblStatus = null!;
     private TableLayoutPanel statCards = null!; // shown only while connected
     private Label statPing = null!, statSuccess = null!, statAvg = null!, statTries = null!;
+    private Button btnPing = null!, btnNewScan = null!; // under the stats, only while connected
+    private Label lblLastReason = null!; // why the last connection ended
+    private ToolStripMenuItem chkShareLan = null!, btnClearCache = null!, btnResetIdentity = null!;
     private PictureBox exitFlag = null!;
     private Label exitText = null!;
     private FlowLayoutPanel exitPanel = null!;
@@ -181,11 +184,15 @@ partial class Form1
         chkSysProxy = new CheckBox { Text = "Set Windows system proxy", AutoSize = true, Margin = new Padding(0, 8, 0, 0) };
         chkStartup = new ToolStripMenuItem("&Connect on startup") { CheckOnClick = true };
         chkPsiphon = new ToolStripMenuItem("Open &Psiphon after connecting") { CheckOnClick = true };
+        chkShareLan = new ToolStripMenuItem("Share proxy on local &network")
+        { AccessibleDescription = "Other devices on your network can use this PC's proxy; it has no password" };
+        btnClearCache = new ToolStripMenuItem("&Clear cache") { AccessibleDescription = "Forget saved gateways and the Tor/Psiphon caches" };
+        btnResetIdentity = new ToolStripMenuItem("Reset WARP &identity...") { AccessibleDescription = "Delete the WARP accounts; a new one is registered on the next connect" };
 
         menu = new MenuStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, Dock = DockStyle.Top };
         menu.Items.AddRange([
-            new ToolStripMenuItem("&Options", null, chkStartup, chkPsiphon),
-            new ToolStripMenuItem("&Tools", null, btnCoreSettings, btnCoreInput, btnInfo),
+            new ToolStripMenuItem("&Options", null, chkStartup, chkPsiphon, chkShareLan),
+            new ToolStripMenuItem("&Tools", null, btnCoreSettings, btnCoreInput, btnInfo, new ToolStripSeparator(), btnClearCache, btnResetIdentity),
             new ToolStripMenuItem("&Help", null, btnUpdates)]);
 
         var status = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Top, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
@@ -205,12 +212,27 @@ partial class Form1
         tryRow.Controls.Add(chkRealDelayTest);
 
         // The connected protocol's numbers as four small cards, like the Android app.
-        statCards = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, RowCount = 1, Margin = new Padding(0, 0, 0, 6), Visible = false, AccessibleName = "Connected protocol stats" };
+        statCards = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, RowCount = 2, Margin = new Padding(0, 0, 0, 6), Visible = false, AccessibleName = "Connected protocol stats" };
         for (var i = 0; i < 4; i++) statCards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
         statPing = StatCard(statCards, "Ping", 0);
         statSuccess = StatCard(statCards, "Success", 1);
         statAvg = StatCard(statCards, "Avg time", 2);
         statTries = StatCard(statCards, "Tries", 3);
+        btnPing = ClassicButton("&Ping test");
+        btnPing.Dock = DockStyle.Fill;
+        btnPing.Margin = new Padding(3);
+        btnPing.AccessibleDescription = "Measure the delay through the tunnel once";
+        btnPing.Click += async (_, _) => await PingTestAsync();
+        btnNewScan = ClassicButton("&New scan");
+        btnNewScan.Dock = DockStyle.Fill;
+        btnNewScan.Margin = new Padding(3);
+        btnNewScan.AccessibleDescription = "Look for a new gateway for this protocol";
+        btnNewScan.Click += (_, _) => NewScan();
+        statCards.Controls.Add(btnPing, 0, 1);
+        statCards.SetColumnSpan(btnPing, 2);
+        statCards.Controls.Add(btnNewScan, 2, 1);
+        statCards.SetColumnSpan(btnNewScan, 2);
+        lblLastReason = new Label { AutoSize = true, Visible = false, ForeColor = Palette.MutedText, Tag = Palette.MutedText, Margin = new Padding(0, 0, 0, 6), AccessibleName = "Last disconnect" };
 
         // Exit location: only the country flag, shown while connected. Never show the exit IP.
         exitPanel = new FlowLayoutPanel { Anchor = AnchorStyles.Right, AutoSize = true, WrapContents = false, Margin = new Padding(8, 0, 0, 0), Visible = false, AccessibleName = "Exit location" };
@@ -228,6 +250,7 @@ partial class Form1
         controlLayout.Controls.Add(actionRow, 0, 2);
         controlLayout.Controls.Add(statCards, 0, 3);
         status.Controls.Add(exitPanel, 1, 0);
+        controlLayout.Controls.Add(lblLastReason, 0, 4);
         controlLayout.Controls.Add(tryRow, 0, 5);
         controlLayout.Controls.Add(lblProtocol, 0, 6);
         controlLayout.Controls.Add(cboProtocol, 0, 7);

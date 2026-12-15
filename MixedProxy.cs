@@ -8,9 +8,10 @@ namespace AetherGui;
 static class MixedProxy
 {
     // Throws SocketException right away when the port is taken; otherwise serves until ct is cancelled.
-    public static Task Start(int port, CancellationToken ct)
+    // lan: listen on every interface so other devices on the network can use it (no password).
+    public static Task Start(int port, CancellationToken ct, bool lan = false)
     {
-        var listener = new TcpListener(IPAddress.Loopback, port);
+        var listener = new TcpListener(lan ? IPAddress.Any : IPAddress.Loopback, port);
         listener.Start();
         return AcceptAsync(listener, ct);
     }
