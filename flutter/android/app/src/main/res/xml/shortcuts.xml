@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="connect"
+        android:shortcutShortLabel="@string/shortcut_connect">
+        <intent
+            android:action="com.aether.aether_gui.action.connect"
+            android:targetClass="com.aether.aether_gui.MainActivity"
+            android:targetPackage="com.aether.aether_gui" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="disconnect"
+        android:shortcutShortLabel="@string/shortcut_disconnect">
+        <intent
+            android:action="com.aether.aether_gui.action.disconnect"
+            android:targetClass="com.aether.aether_gui.MainActivity"
+            android:targetPackage="com.aether.aether_gui" />
+    </shortcut>
+</shortcuts>

@@ -5,7 +5,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
+import android.os.Bundle
 import android.net.VpnService
 import android.os.Build
 import android.os.PowerManager
@@ -17,11 +20,27 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 class MainActivity : FlutterActivity() {
-    private var pendingConsent: Pair<Int, MethodChannel.Result>? = null
+    private var pendingConsent: Pair<Intent, MethodChannel.Result>? = null
+    // Connect/disconnect asked for by the tile, a shortcut or the widget; Dart takes it when it is ready.
+    private var launchAction: String? = null
     private var pendingStart: MethodChannel.Result? = null
     private var pendingStop: MethodChannel.Result? = null
     private var channel: MethodChannel? = null
     private var receiverRegistered = false
+    // This app is excluded from its own VPN, so its default network is the real Wi-Fi or mobile one.
+    private var lastNetwork: Network? = null
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val previous = lastNetwork
+            lastNetwork = network
+            if (previous != null && previous != network) runOnUiThread { channel?.invokeMethod("networkChanged", null) }
+        }
+
+        override fun onLost(network: Network) {
+            if (network == lastNetwork) lastNetwork = null
+        }
+    }
+    private var networkWatched = false
     private val vpnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != AetherVpn.VPN_STATE_CHANGED) return
@@ -49,9 +68,34 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        takeLaunchIntent(intent)
+        super.onCreate(savedInstanceState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (takeLaunchIntent(intent)) channel?.invokeMethod("launchAction", null)
+    }
+
+    private fun takeLaunchIntent(intent: Intent?): Boolean {
+        // Reopening from Recents replays the intent that started the task: not a new request.
+        if (intent == null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return false
+        val action = intent.action?.takeIf { it in LAUNCH_ACTIONS } ?: return false
+        launchAction = action.substringAfterLast('.')
+        return true
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "aether").also { methodChannel ->
+            if (!networkWatched) networkWatched = try {
+                getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkCallback)
+                true
+            } catch (e: Exception) {
+                Log.w("MainActivity", "network watcher unavailable: ${e.message}")
+                false
+            }
             methodChannel.setMethodCallHandler { call, result ->
                 when (call.method) {
                 "dirs" -> result.success(listOf(applicationInfo.nativeLibraryDir, filesDir.path))
@@ -72,18 +116,35 @@ class MainActivity : FlutterActivity() {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(call.arguments as String)))
                     result.success(null)
                 }
+                "takeLaunchAction" -> {
+                    result.success(launchAction)
+                    launchAction = null
+                }
+                // This app is outside its own VPN, so this is the real Wi-Fi or mobile network.
+                "networkAvailable" -> result.success(
+                    getSystemService(ConnectivityManager::class.java).activeNetwork != null
+                )
+                "vpnStats" -> result.success(AetherVpn.stats()?.toList())
+                "installedApps" -> result.success(installedApps())
+                "vpnPause" -> beginVpnStop(result, AetherVpn.PAUSE)
                 "vpnStart" -> {
-                    val port = call.arguments as? Int
+                    val args = call.arguments as? Map<*, *>
+                    val port = args?.get("port") as? Int
+                    val start = Intent(this, AetherVpn::class.java)
+                        .putExtra(AetherVpn.EXTRA_PORT, port ?: 0)
+                        .putExtra(AetherVpn.EXTRA_INCLUDE, args?.get("include") == true)
+                        .putExtra(AetherVpn.EXTRA_APPS, (args?.get("apps") as? List<*>).orEmpty()
+                            .filterIsInstance<String>().toTypedArray())
                     if (port == null || port !in 1..65535) {
                         result.error("invalid_port", "SOCKS port must be between 1 and 65535", null)
                     } else if (AetherVpn.isTunnelOwned()) {
                         result.success(true)
                     } else {
                         val consent = VpnService.prepare(this)
-                        if (consent == null) beginVpnStart(port, result)
+                        if (consent == null) beginVpnStart(start, result)
                         else {
                             pendingConsent?.second?.success(false)
-                            pendingConsent = port to result
+                            pendingConsent = start to result
                             try {
                                 startActivityForResult(consent, VPN_CONSENT)
                             } catch (e: Exception) {
@@ -113,6 +174,11 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        if (networkWatched) {
+            runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback) }
+            networkWatched = false
+            lastNetwork = null
+        }
         if (receiverRegistered) {
             unregisterReceiver(vpnReceiver)
             receiverRegistered = false
@@ -170,10 +236,20 @@ class MainActivity : FlutterActivity() {
         return false
     }
 
-    private fun beginVpnStart(port: Int, result: MethodChannel.Result) {
+    private fun installedApps(): List<List<String>> {
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return packageManager.queryIntentActivities(launcher, 0)
+            .map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }
+            .filter { it.first != packageName }
+            .distinctBy { it.first }
+            .sortedBy { it.second.lowercase() }
+            .map { listOf(it.first, it.second) }
+    }
+
+    private fun beginVpnStart(start: Intent, result: MethodChannel.Result) {
         pendingStart?.success(false)
         pendingStart = result
-        if (!startVpn(port)) completePendingStart(false, "Unable to start the VPN service")
+        if (!dispatchService(start)) completePendingStart(false, "Unable to start the VPN service")
     }
 
     private fun completePendingStart(success: Boolean, error: String? = null) {
@@ -184,10 +260,10 @@ class MainActivity : FlutterActivity() {
         else result.success(false)
     }
 
-    private fun beginVpnStop(result: MethodChannel.Result) {
+    private fun beginVpnStop(result: MethodChannel.Result, action: String = AetherVpn.STOP) {
         pendingStop?.success(false)
         pendingStop = result
-        if (!dispatchService(Intent(this, AetherVpn::class.java).setAction(AetherVpn.STOP))) {
+        if (!dispatchService(Intent(this, AetherVpn::class.java).setAction(action))) {
             completePendingStop(false, "Unable to stop the VPN service")
         }
     }
@@ -199,10 +275,6 @@ class MainActivity : FlutterActivity() {
         else result.error("vpn_stop", error ?: "Native VPN teardown failed", null)
     }
 
-    private fun startVpn(port: Int): Boolean = dispatchService(
-        Intent(this, AetherVpn::class.java).putExtra(AetherVpn.EXTRA_PORT, port),
-    )
-
     private fun dispatchService(intent: Intent): Boolean = try {
         startService(intent) != null
     } catch (_: Exception) {
@@ -213,14 +285,18 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != VPN_CONSENT) return
-        val (port, result) = pendingConsent ?: return
+        val (start, result) = pendingConsent ?: return
         pendingConsent = null
-        if (resultCode == RESULT_OK) beginVpnStart(port, result)
+        if (resultCode == RESULT_OK) beginVpnStart(start, result)
         else result.success(false)
     }
 
     companion object {
         const val VPN_CONSENT = 1
+        const val ACTION_CONNECT = "com.aether.aether_gui.action.connect"
+        const val ACTION_DISCONNECT = "com.aether.aether_gui.action.disconnect"
+        const val ACTION_TOGGLE = "com.aether.aether_gui.action.toggle"
+        private val LAUNCH_ACTIONS = setOf(ACTION_CONNECT, ACTION_DISCONNECT, ACTION_TOGGLE)
         private val OEM_SCREENS = listOf(
             "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
             "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",

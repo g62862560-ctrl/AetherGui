@@ -292,19 +292,29 @@ class Aether {
   static const _ch = MethodChannel('aether');
   static FutureOr<void> Function()? _onVpnRevoked;
   static FutureOr<void> Function(NativeVpnState)? _onVpnState;
+  static void Function()? _onNetworkChanged;
+  static void Function()? _onLaunchAction;
 
   static void setVpnHandlers({
     FutureOr<void> Function()? onRevoked,
     FutureOr<void> Function(NativeVpnState)? onState,
+    void Function()? onNetworkChanged,
+    void Function()? onLaunchAction,
   }) {
+    _onLaunchAction = onLaunchAction;
     _onVpnRevoked = onRevoked;
     _onVpnState = onState;
+    _onNetworkChanged = onNetworkChanged;
     _ch.setMethodCallHandler((call) async {
       if (call.method == 'vpnRevoked') {
         await _onVpnRevoked?.call();
       } else if (call.method == 'vpnState') {
         final state = NativeVpnState.from(call.arguments);
         if (state != null) await _onVpnState?.call(state);
+      } else if (call.method == 'networkChanged') {
+        _onNetworkChanged?.call();
+      } else if (call.method == 'launchAction') {
+        _onLaunchAction?.call();
       }
     });
   }
@@ -322,10 +332,18 @@ class Aether {
 
   // Full-device VPN (tun2socks onto the SOCKS port). Native returns true only
   // after the service owns a TUN and tun2socks has started, never on dispatch alone.
-  static Future<bool> vpnStart() async {
+  // Split tunneling: with include, only [apps] use the VPN; otherwise [apps] bypass it.
+  static Future<bool> vpnStart({
+    List<String> apps = const [],
+    bool include = false,
+  }) async {
     try {
       return await _ch
-              .invokeMethod<bool>('vpnStart', socksPort)
+              .invokeMethod<bool>('vpnStart', {
+                'port': socksPort,
+                'apps': apps,
+                'include': include,
+              })
               .timeout(const Duration(seconds: 15)) ??
           false;
     } catch (_) {
@@ -343,6 +361,76 @@ class Aether {
     } catch (_) {
       return false;
     }
+  }
+
+  // Closes the TUN but leaves the core running; the native state reports reason "paused".
+  static Future<bool> vpnPause() async {
+    try {
+      return await _ch
+              .invokeMethod<bool>('vpnPause')
+              .timeout(const Duration(seconds: 10)) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // hev counters since the TUN came up: (received bytes, sent bytes), null without an owned TUN.
+  static Future<(int, int)?> vpnTraffic() async {
+    try {
+      final s = await _ch.invokeListMethod<int>('vpnStats');
+      return s == null || s.length < 4 ? null : (s[3], s[1]);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // The phone's own Wi-Fi or mobile network (the app is outside its VPN). True when unknown.
+  static Future<bool> networkAvailable() async {
+    try {
+      return await _ch.invokeMethod<bool>('networkAvailable') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  // Launchable apps as (package, label), sorted by label.
+  static Future<List<(String, String)>> installedApps() async {
+    final apps = await _ch.invokeListMethod<List<Object?>>('installedApps');
+    return [for (final a in apps ?? const []) (a[0] as String, a[1] as String)];
+  }
+
+  // 'connect', 'disconnect' or 'toggle' from the Quick Settings tile, a shortcut or the widget.
+  static Future<String?> takeLaunchAction() async {
+    try {
+      return await _ch.invokeMethod<String>('takeLaunchAction');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // What the core saved for one network (gateways that answered there) and the Tor/Psiphon caches.
+  // Identity files (*.toml without -lastconn) hold private keys and are never touched here.
+  static bool isCacheEntry(String name) =>
+      name.endsWith('-lastconn.toml') ||
+      name.endsWith('-tor') ||
+      name.endsWith('-psiphon') ||
+      RegExp(r'^psiphon-\d+$').hasMatch(name);
+
+  // WARP identities: *.toml that are not the lastconn cache.
+  static bool isIdentityFile(String name) =>
+      name.endsWith('.toml') && !name.endsWith('-lastconn.toml');
+
+  static int deleteEntries(bool Function(String name) match) {
+    var n = 0;
+    for (final e in Directory(dir).listSync(followLinks: false)) {
+      if (!match(e.path.split('/').last)) continue;
+      try {
+        e.deleteSync(recursive: true);
+        n++;
+      } catch (_) {}
+    }
+    return n;
   }
 
   // Proxy mode: the same service without a tun, only so Android keeps the app alive in the background.
@@ -697,15 +785,53 @@ class Aether {
       ...options.arguments,
       if (p.args.contains('--tor')) ...['--tor-pt', lyrebird],
       if (p.args.contains('--psiphon')) ...['--psiphon-bin', psiphon],
+      // After a datastore failure Psiphon gets a fresh folder; the broken one may still be locked.
+      if (usesPsiphon &&
+          psiphonSlot > 0 &&
+          !options.arguments.contains('--psiphon-dir')) ...[
+        '--psiphon-dir',
+        '$dir/psiphon-$psiphonSlot',
+      ],
       // Forward modes have TWO listeners: the VPN and latency test must use
       // the second (Tor/Psiphon) exit, not silently stay on the WARP exit.
       '--bind',
-      '127.0.0.1:${torExit || psiphonExit ? _internalPort : socksPort}',
-      if (torExit) ...['--tor-bind', '127.0.0.1:$socksPort'],
-      if (psiphonExit) ...['--psiphon-bind', '127.0.0.1:$socksPort'],
-      p.httpFlag, '127.0.0.1:$httpPort',
+      torExit || psiphonExit
+          ? '127.0.0.1:$_internalPort'
+          : '$listenHost:$socksPort',
+      if (torExit) ...['--tor-bind', '$listenHost:$socksPort'],
+      if (psiphonExit) ...['--psiphon-bind', '$listenHost:$socksPort'],
+      p.httpFlag, '$listenHost:$httpPort',
     ];
   }
+
+  static var psiphonSlot = 0;
+
+  // Hotspot/LAN sharing: the user-facing proxies listen on every interface. They have no password.
+  static var shareLan = false;
+  static String get listenHost => shareLan ? '0.0.0.0' : '127.0.0.1';
+
+  // This phone's addresses other devices can reach (Wi-Fi, hotspot); the VPN's own 198.18.x is left out.
+  static Future<List<String>> lanAddresses() async {
+    try {
+      return [
+        for (final i in await NetworkInterface.list(
+          type: InternetAddressType.IPv4,
+        ))
+          for (final a in i.addresses)
+            if (!a.isLoopback && !a.address.startsWith('198.18.')) a.address,
+      ];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  // Psiphon and Tor answer slowly and often stall one new request while the rest of the traffic flows.
+  static bool isSlowRoute(Preset p) =>
+      RegExp(r'--(psiphon|tor)').hasMatch(p.args);
+
+  // Psiphon could not open its datastore (locked by a leftover, or corrupt).
+  static bool isDatastoreFailure(String line) =>
+      line.contains('tryDatastoreOpenDB') || line.contains('openDataStore');
 
   static Map<String, String> coreEnvironment(String scan, bool freshScan) => {
     'AETHER_SCAN': scan,
@@ -842,14 +968,17 @@ class Aether {
     }
   }
 
-  static Future<int?> ping(Cancel ct) async {
+  static Future<int?> ping(
+    Cancel ct, {
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
     ct.check();
     final sw = Stopwatch()..start();
     // A timed-out Future does not cancel its HTTP request. Never retain probe
     // sockets across a network outage or a replacement proxy/core session.
     final http = HttpClient()
       ..findProxy = ((_) => 'PROXY 127.0.0.1:$httpPort')
-      ..connectionTimeout = const Duration(seconds: 3);
+      ..connectionTimeout = timeout;
     Future<int?> get() async {
       final req = await http.getUrl(Uri.parse(testUrl));
       req.persistentConnection = false;
@@ -862,7 +991,7 @@ class Aether {
     int? ms;
     try {
       ms = await Future.any<int?>([
-        get().timeout(const Duration(seconds: 3)),
+        get().timeout(timeout),
         ct._done.future.then<int?>((_) => null),
       ]);
     } catch (_) {

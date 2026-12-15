@@ -32,7 +32,11 @@ void main() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
         expect(call.method, 'vpnStart');
-        expect(call.arguments, Aether.socksPort);
+        expect(call.arguments, {
+          'port': Aether.socksPort,
+          'apps': <String>[],
+          'include': false,
+        });
         return true;
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));

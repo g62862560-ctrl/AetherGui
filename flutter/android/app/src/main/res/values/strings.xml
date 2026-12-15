@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tile_label">Aether</string>
+    <string name="widget_on">Aether: on</string>
+    <string name="widget_off">Aether: off</string>
+    <string name="widget_description">Shows whether Aether is on; tap to connect or disconnect</string>
+    <string name="shortcut_connect">Connect</string>
+    <string name="shortcut_disconnect">Disconnect</string>
+</resources>

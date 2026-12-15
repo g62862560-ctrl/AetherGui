@@ -4,9 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Intent
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
 import android.util.Log
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -18,11 +20,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AetherVpn : VpnService() {
     private var tun: ParcelFileDescriptor? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        current = this
+    }
+
     @Synchronized
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            STOP, DISCONNECT -> {
-                val stopped = stop("disconnected", reason = "requested")
+            STOP, DISCONNECT, PAUSE -> {
+                // Pause closes only the TUN: Flutter keeps the core running so resuming is instant.
+                val stopped = stop("disconnected", reason = if (intent?.action == PAUSE) "paused" else "requested")
                 if (!stopped) Log.e(TAG, "native teardown failed during requested stop")
                 stopSelfResult(startId)
                 return START_NOT_STICKY
@@ -53,7 +61,7 @@ class AetherVpn : VpnService() {
         val port = intent?.getIntExtra(EXTRA_PORT, DEFAULT_PORT) ?: DEFAULT_PORT
         if (port !in 1..65535) return failStart("Invalid SOCKS port")
         try {
-            val t = Builder()
+            val builder = Builder()
                 .setSession("Aether VPN")
                 .setMtu(MTU)
                 .addAddress("198.18.0.1", 32)
@@ -61,8 +69,8 @@ class AetherVpn : VpnService() {
                 .addAddress("fc00::1", 128)
                 .addRoute("::", 0)
                 .addDnsServer(DNS)
-                .addDisallowedApplication(packageName)
-                .establish() ?: return failStart("VPN permission was revoked before the tunnel was established")
+            splitTunnel(builder, intent)
+            val t = builder.establish() ?: return failStart("VPN permission was revoked before the tunnel was established")
             tun = t
             val conf = File(cacheDir, "tun.yml")
             conf.writeText(
@@ -82,6 +90,10 @@ class AetherVpn : VpnService() {
                   netmask: 255.192.0.0
                   cache-size: 10000
                 misc:
+                  tcp-buffer-size: 262144
+                  connect-timeout: 30000
+                  tcp-read-write-timeout: 300000
+                  udp-read-write-timeout: 60000
                   log-level: warn
                 """.trimIndent()
             )
@@ -94,6 +106,21 @@ class AetherVpn : VpnService() {
             return failStart(e.message ?: e.javaClass.simpleName)
         }
         return START_NOT_STICKY
+    }
+
+    // Android refuses allowed and disallowed apps in one Builder. This app must never enter its own TUN:
+    // the core's traffic would loop back into it. Uninstalled packages are skipped.
+    private fun splitTunnel(builder: Builder, intent: Intent?) {
+        val apps = intent?.getStringArrayExtra(EXTRA_APPS).orEmpty().filter { it != packageName }
+        if (intent?.getBooleanExtra(EXTRA_INCLUDE, false) == true) {
+            val allowed = apps.count { runCatching { builder.addAllowedApplication(it) }.isSuccess }
+            if (allowed > 0) return
+            Log.w(TAG, "no selected app is installed; routing all apps")
+        }
+        builder.addDisallowedApplication(packageName)
+        if (intent?.getBooleanExtra(EXTRA_INCLUDE, false) != true) {
+            apps.forEach { runCatching { builder.addDisallowedApplication(it) } }
+        }
     }
 
     private fun notification(showDisconnect: Boolean): Notification {
@@ -134,6 +161,7 @@ class AetherVpn : VpnService() {
         val wasOwned = tunnelOwned.get()
         stop(null)
         if (wasOwned) publishState("disconnected", owned = false)
+        if (current === this) current = null
         super.onDestroy()
     }
 
@@ -191,18 +219,23 @@ class AetherVpn : VpnService() {
         error?.let { intent.putExtra(EXTRA_ERROR, it) }
         reason?.let { intent.putExtra(EXTRA_REASON, it) }
         sendBroadcast(intent)
+        runCatching { TileService.requestListeningState(this, ComponentName(this, AetherTile::class.java)) }
+        AetherWidget.refresh(this)
     }
 
     // Must match hev-jni.c exactly: JNI_OnLoad registers all four, one mismatch aborts the app.
     private external fun TProxyStartService(configPath: String, fd: Int): Boolean
     private external fun TProxyStopService(): Boolean
     @Suppress("unused") private external fun TProxyIsRunning(): Boolean
-    @Suppress("unused") private external fun TProxyGetStats(): LongArray
+    private external fun TProxyGetStats(): LongArray
 
     companion object {
         const val STOP = "stop"
         const val DISCONNECT = "com.aether.aether_gui.DISCONNECT"
         const val KEEP_ALIVE = "keepAlive"
+        const val PAUSE = "pause"
+        const val EXTRA_APPS = "apps"
+        const val EXTRA_INCLUDE = "include"
         const val VPN_STATE_CHANGED = "com.aether.aether_gui.VPN_STATE_CHANGED"
         const val EXTRA_STATE = "state"
         const val EXTRA_OWNED = "owned"
@@ -218,7 +251,14 @@ class AetherVpn : VpnService() {
         private const val TAG = "AetherVpn"
         private val tunnelOwned = AtomicBoolean(false)
 
+        @Volatile private var current: AetherVpn? = null
+
         fun isTunnelOwned(): Boolean = tunnelOwned.get()
+
+        // hev counters since the TUN came up: tx packets, tx bytes, rx packets, rx bytes.
+        fun stats(): LongArray? = if (!tunnelOwned.get()) null else current?.let {
+            runCatching { it.TProxyGetStats() }.getOrNull()
+        }
 
         init {
             System.loadLibrary("hev-socks5-tunnel")

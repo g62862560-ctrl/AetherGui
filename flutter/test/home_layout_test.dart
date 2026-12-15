@@ -339,8 +339,17 @@ void main() {
       expect(tester.takeException(), isNull);
 
       await tester.scrollUntilVisible(
-        find.text('Core settings'),
+        find.text('Advanced'),
         -200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(find.text('Advanced'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Advanced'));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('Core settings'),
+        100,
         scrollable: find.byType(Scrollable).first,
       );
       await tester.tap(find.text('Core settings'));

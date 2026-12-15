@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 // Flutter 3.50 moved Material to package:material_ui; migrate before it is removed here.
@@ -6,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'aether.dart';
+import 'app_picker_page.dart';
 import 'battery_guide.dart';
 import 'auto_order_page.dart';
 import 'protocol_order_sheet.dart';
@@ -128,6 +130,21 @@ class _HomePageState extends State<HomePage> {
       _trySecondsText = TextEditingController();
   // preset index -> ms its last connect took, -1 = failed; orders Auto
   var _connectMs = <int, int>{};
+  // 'network' (set by Android) or 'rescan' (New scan): the connected session's monitor stops and the
+  // same protocol starts again with a fresh scan.
+  String? _restart;
+  String? _lastReason; // why the last connection ended, shown on Home
+  bool _paused = false; // Pause closed the VPN; the core keeps running
+  String _splitMode =
+      'off'; // split tunneling: off, include (only selected apps), exclude
+  var _splitApps = <String>{};
+  int? _rxBps, _txBps; // tunnel traffic per second while the VPN is on
+  int _lastRxAt = 0; // when tunnel data last arrived (ms since epoch)
+  Timer? _trafficTimer;
+  // Kept, not rebuilt: the traffic timer rebuilds Settings every second.
+  var _lanAddresses = Aether.lanAddresses();
+  Preset?
+  _retryPreset; // tried again right away instead of moving on in the order
   var _droppedPreset =
       -1; // its last session dropped, so its next attempt scans fresh
   // Auto's order as preset indexes, kept current after each connect and editable; empty = speed ranking
@@ -145,7 +162,13 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    Aether.setVpnHandlers(onRevoked: _vpnRevoked, onState: _vpnStateChanged);
+    Aether.setVpnHandlers(
+      onRevoked: _vpnRevoked,
+      onState: _vpnStateChanged,
+      // Wi-Fi <-> mobile data: the old sockets and the saved gateway belong to the old network.
+      onNetworkChanged: () => _restart = 'network',
+      onLaunchAction: _launchAction,
+    );
     var hadSettings = false;
     try {
       final s = _settings.readAsStringSync();
@@ -171,6 +194,14 @@ class _HomePageState extends State<HomePage> {
       _vpn = !s.contains('Mode=proxy');
       _showActivity = !s.contains('ShowActivity=0');
       _realDelayTest = Aether.parseRealDelayTest(s);
+      final split = RegExp(r'SplitMode=(\w+)').firstMatch(s)?.group(1);
+      if (split == 'include' || split == 'exclude') _splitMode = split!;
+      _splitApps = {
+        ...?RegExp(
+          r'SplitApps=(.+)',
+        ).firstMatch(s)?.group(1)?.split(',').where((a) => a.isNotEmpty),
+      };
+      Aether.shareLan = s.contains('ShareLan=1');
       final http = RegExp(r'HttpPort=(\d+)').firstMatch(s)?.group(1) ?? '';
       final socks = RegExp(r'SocksPort=(\d+)').firstMatch(s)?.group(1) ?? '';
       if (Aether.portError(http, int.tryParse(socks) ?? 0) == null &&
@@ -225,6 +256,7 @@ class _HomePageState extends State<HomePage> {
     });
     _saveSettings(); // persist the one-time Auto-order migration and defaults
     _checkStartupUpdates(hadSettings);
+    _launchAction(); // the app may have been opened by the tile, a shortcut or the widget
     if (_autoConnect) {
       _log('Auto-connecting in ${startupDelayMs ~/ 1000}s...');
       Future.delayed(const Duration(milliseconds: startupDelayMs), () {
@@ -236,6 +268,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     Aether.setVpnHandlers();
+    _trafficTimer?.cancel();
     _ct?.cancel();
     _killProcess();
     _scroll.dispose();
@@ -248,8 +281,151 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
+  // The Quick Settings tile, a launcher shortcut or the widget asked to connect, disconnect or toggle.
+  Future<void> _launchAction() async {
+    final action = await Aether.takeLaunchAction();
+    if (!mounted || action == null) return;
+    if (action == 'toggle' || (action == 'connect') != (_ct != null)) {
+      _connect();
+    }
+  }
+
+  Future<bool> _startVpn() => Aether.vpnStart(
+    apps: _splitMode == 'off' ? const [] : _splitApps.toList(),
+    include: _splitMode == 'include',
+  );
+
+  void _startTraffic() {
+    _trafficTimer?.cancel();
+    _lastRxAt = 0;
+    (int, int)? last;
+    _trafficTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+      final now = await Aether.vpnTraffic();
+      if (!mounted) return;
+      final prev = last;
+      last = now;
+      // Counters restart with the TUN (Pause/Resume): skip that one step.
+      if (now == null || prev == null || now.$1 < prev.$1) return;
+      // hev answers DNS and TCP handshakes itself, so only a real amount of download proves the upstream.
+      if (now.$1 - prev.$1 >= 16384) {
+        _lastRxAt = DateTime.now().millisecondsSinceEpoch;
+      }
+      setState(() {
+        _rxBps = now.$1 - prev.$1;
+        _txBps = now.$2 - prev.$2;
+      });
+    });
+  }
+
+  void _stopTraffic() {
+    _trafficTimer?.cancel();
+    _trafficTimer = null;
+    _rxBps = _txBps = null;
+  }
+
+  static String _rate(int? bps) => bps == null
+      ? '-'
+      : bps >= 1 << 20
+      ? '${(bps / (1 << 20)).toStringAsFixed(1)} MB/s'
+      : '${(bps / 1024).toStringAsFixed(bps < 10240 ? 1 : 0)} KB/s';
+
+  Future<void> _pingTest() async {
+    final ct = _ct;
+    if (ct == null) return;
+    _setDelay('testing');
+    try {
+      final ms = await Aether.ping(ct, timeout: const Duration(seconds: 10));
+      _setDelay(ms == null ? 'timeout' : '$ms ms');
+    } on Cancelled {
+      // disconnected meanwhile
+    }
+  }
+
+  void _newScan() {
+    if (_ct == null || _statusColor != seaGreen) return;
+    _restart = 'rescan';
+    _step('New scan requested.', orange);
+  }
+
+  // Pause closes only the TUN, so apps use the normal internet; the core stays connected for an instant resume.
+  Future<void> _togglePause() async {
+    if (_ct == null) return;
+    if (_paused) {
+      if (await _startVpn()) {
+        _vpnStartedBySession = true;
+        setState(() => _paused = false);
+        _startTraffic();
+        _step('VPN resumed.', seaGreen);
+      } else {
+        _logError('Could not resume the VPN.');
+      }
+      return;
+    }
+    setState(
+      () => _paused = true,
+    ); // set first: the native state updates arrive during the call
+    _stopTraffic();
+    if (await Aether.vpnPause()) {
+      _vpnStartedBySession = false;
+      // The VPN service stopped with the TUN; keep a foreground service so Android keeps the core alive.
+      await Aether.keepAlive();
+      _step('VPN paused: apps use the normal internet.', orange);
+    } else {
+      setState(() => _paused = false);
+      _logError('Could not pause the VPN.');
+    }
+  }
+
+  Future<void> _clearCache() async {
+    final n = Aether.deleteEntries(Aether.isCacheEntry);
+    _log('Cleared $n saved gateway/cache entries.');
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Cache cleared.')));
+  }
+
+  Future<void> _resetIdentity() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Reset WARP identity?'),
+        content: const Text(
+          'This deletes the WARP accounts stored on this phone. A new one is registered on the next '
+          'connect. A Zero Trust team sign-in must be done again. This cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Reset'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final n = Aether.deleteEntries(Aether.isIdentityFile);
+    _log('Deleted $n WARP identity file(s).');
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('WARP identity reset.')));
+  }
+
+  Future<void> _pickApps() async {
+    final picked = await Navigator.push<Set<String>>(
+      context,
+      MaterialPageRoute(builder: (_) => AppPickerPage(selected: _splitApps)),
+    );
+    if (picked == null) return;
+    setState(() => _splitApps = picked);
+    _saveSettings();
+  }
+
   Future<void> _vpnRevoked() async {
     if (!mounted) return;
+    _lastReason = 'VPN revoked (another VPN started)';
     _connection.transition(
       ConnectionPhase.recovering,
       message: 'VPN permission or ownership was revoked.',
@@ -277,6 +453,9 @@ class _HomePageState extends State<HomePage> {
   Future<void> _vpnStateChanged(NativeVpnState state) async {
     if (!mounted) return;
     switch (state.state) {
+      case 'stopping' || 'disconnected'
+          when _paused && state.reason != 'revoked':
+        _log('VPN paused; core still running.');
       case 'starting':
         _connection.transition(ConnectionPhase.startingVpn, clearMessage: true);
       case 'connected':
@@ -330,10 +509,17 @@ class _HomePageState extends State<HomePage> {
         _steps.clear();
         _exitInfo = null;
       });
+      // Psiphon folders from an earlier session's datastore retries; no core runs now.
+      Aether.psiphonSlot = 0;
+      try {
+        Aether.deleteEntries((n) => RegExp(r'^psiphon-\d+$').hasMatch(n));
+      } catch (_) {}
       try {
         await _run(ct);
       } finally {
         _ct = null;
+        _paused = false;
+        _stopTraffic();
       }
       _connection.transition(ConnectionPhase.disconnected);
       if (mounted) setState(() {});
@@ -354,7 +540,9 @@ class _HomePageState extends State<HomePage> {
     'MenuOrder=${_menuOrder.join(',')}\n'
     'Stats=${Aether.formatStats(_stats)}\n'
     'OrderVersion=3\n'
-    'TrySeconds=$_trySeconds\n',
+    'TrySeconds=$_trySeconds\n'
+    'SplitMode=$_splitMode\nSplitApps=${_splitApps.join(',')}\n'
+    'ShareLan=${Aether.shareLan ? 1 : 0}\n',
   );
 
   List<int> _autoIndexes([List<int>? saved]) => [
@@ -372,6 +560,8 @@ class _HomePageState extends State<HomePage> {
   // A chosen preset is retried unless Next protocol is pressed.
   Future<bool> _stopAttempt({Cancel? ct}) async {
     _connection.transition(ConnectionPhase.stopping);
+    _stopTraffic();
+    _paused = false;
     _log(
       'Lifecycle: stopping attempt; core=${_process?.p.pid}, vpnOwned=$_vpnStartedBySession.',
     );
@@ -415,6 +605,14 @@ class _HomePageState extends State<HomePage> {
                 : [Aether.presets[chosen]],
           );
         }
+        // Offline: wait instead of spending protocols on a network that is not there.
+        if (!await Aether.networkAvailable()) {
+          _setStatus('Waiting for network', orange);
+          _step('No network; waiting for Wi-Fi or mobile data...', orange);
+          while (!await Aether.networkAvailable()) {
+            await ct.delay(2000);
+          }
+        }
         final p = untried.removeAt(0);
         if (!await _stopAttempt(ct: ct)) {
           _connection.transition(
@@ -433,6 +631,8 @@ class _HomePageState extends State<HomePage> {
             attempt,
           );
           await attempt.delay(1000);
+          final retry = _retryPreset;
+          if (retry != null) untried.insert(0, retry);
         } on Cancelled {
           if (ct.isCancelled) rethrow;
           if (!await _stopAttempt(ct: ct)) return;
@@ -445,6 +645,7 @@ class _HomePageState extends State<HomePage> {
         } finally {
           _attempt = null;
           _nextRequested = false;
+          _retryPreset = null;
         }
       }
     } on Cancelled {
@@ -478,8 +679,9 @@ class _HomePageState extends State<HomePage> {
     var coreFailed = false, portConflict = false;
     final readyMarker = Aether.readyMarker(p);
     var coreReady = readyMarker == null;
-    var dropped = false;
+    var dropped = false, datastoreFailed = false;
     void coreLog(String line) {
+      if (Aether.isDatastoreFailure(line)) datastoreFailed = true;
       if (!coreReady && line.contains(readyMarker!)) coreReady = true;
       if (_statusColor == seaGreen && Aether.isTunnelDrop(line)) dropped = true;
       final progress = Aether.torBootstrapProgress(line);
@@ -574,7 +776,7 @@ class _HomePageState extends State<HomePage> {
         vpnStarted = true;
         _vpnStartedBySession = true;
       } else {
-        vpnStarted = await Aether.vpnStart();
+        vpnStarted = await _startVpn();
         if (vpnStarted) _vpnStartedBySession = true;
       }
     }
@@ -632,11 +834,21 @@ class _HomePageState extends State<HomePage> {
       // Keep the core's own message: it says why, this line only says what happened.
       coreFailed ? _log(failure) : _logError(failure);
       _addStep(failure, red);
+      // A locked or corrupt Psiphon datastore: try the same route again with a fresh data folder.
+      if (datastoreFailed && Aether.psiphonSlot < 3) {
+        Aether.psiphonSlot++;
+        _retryPreset = p;
+        _log(
+          '${p.name}: Psiphon datastore failed; retrying with a fresh data folder.',
+        );
+      }
       await _stopAttempt(ct: ct);
       return;
     }
 
     _droppedPreset = -1;
+    _restart = null;
+    _lastReason = null;
     _connection.transition(ConnectionPhase.connected);
     _setStatus('Connected: ${p.name}', seaGreen);
     if (mounted) setState(() => _error = null);
@@ -671,10 +883,14 @@ class _HomePageState extends State<HomePage> {
       await _stopAttempt(ct: ct);
       return;
     }
+    if (_vpn) _startTraffic();
+    final slow = Aether.isSlowRoute(p);
+    final probeTimeout = Duration(seconds: slow ? 15 : 3);
     if (!realDelayTest) {
       _setDelay('not tested');
       while (!proc.exited) {
         await ct.delay(1000);
+        if (_restart != null) break;
         if (!dropped) continue;
         // The core reconnects on its own, but a Psiphon exit may never print "ready" again,
         // so only a working light check proves the tunnel is back.
@@ -684,11 +900,19 @@ class _HomePageState extends State<HomePage> {
           '${p.name}: tunnel dropped; waiting for the core to reconnect...',
           orange,
         );
-        final deadline = DateTime.now().add(const Duration(seconds: 60));
+        var deadline = DateTime.now().add(const Duration(seconds: 60));
         var back = false;
-        while (!back && !proc.exited && DateTime.now().isBefore(deadline)) {
+        while (!back &&
+            _restart == null &&
+            !proc.exited &&
+            DateTime.now().isBefore(deadline)) {
           await ct.delay(5000);
-          back = await Aether.ping(ct) != null;
+          // Offline time does not count: the core cannot reconnect without a network.
+          if (!await Aether.networkAvailable()) {
+            deadline = DateTime.now().add(const Duration(seconds: 60));
+            continue;
+          }
+          back = await Aether.ping(ct, timeout: probeTimeout) != null;
         }
         if (!back) break;
         dropped = false;
@@ -698,15 +922,37 @@ class _HomePageState extends State<HomePage> {
         _step('${p.name}: tunnel is back.', seaGreen);
       }
     } else {
-      for (var fails = 0; fails < 2;) {
+      // Slow routes get more patience; data that arrived in the last 20s proves the link is alive.
+      final limit = slow ? 5 : 2;
+      for (var fails = 0; fails < limit;) {
         _setDelay(ms == null ? 'timeout' : '$ms ms');
-        await ct.delay(5000);
-        if (proc.exited) break;
-        ms = await Aether.ping(ct);
-        fails = ms == null ? fails + 1 : 0;
+        for (var i = 0; i < (slow ? 8 : 5) && _restart == null; i++) {
+          await ct.delay(1000);
+        }
+        if (proc.exited || _restart != null) break;
+        ms = await Aether.ping(ct, timeout: probeTimeout);
+        final recentData =
+            DateTime.now().millisecondsSinceEpoch - _lastRxAt < 20000;
+        fails = ms == null && !recentData ? fails + 1 : 0;
       }
     }
     _droppedPreset = presetIndex;
+    if (_restart case final restart?) {
+      _restart = null;
+      _retryPreset = p;
+      final why = restart == 'network' ? 'network changed' : 'new scan';
+      if (restart == 'network') _lastReason = 'The network changed';
+      _log('${p.name}: $why; reconnecting with a fresh scan.');
+      _addStep('${p.name}: $why; reconnecting.', orange);
+      _exitInfo = null;
+      await _stopAttempt(ct: ct);
+      return;
+    }
+    _lastReason = proc.exited
+        ? 'The core stopped'
+        : realDelayTest
+        ? 'The delay test failed repeatedly'
+        : 'The tunnel dropped and did not come back';
     _logError('${p.name}: connection lost, resetting VPN before switching.');
     _exitInfo = null;
     _addStep('${p.name}: connection lost; resetting VPN.', red);
@@ -1218,10 +1464,43 @@ class _HomePageState extends State<HomePage> {
                       minHeight: 6,
                     ),
                   ],
+                  if (_lastReason != null && _statusColor != seaGreen) ...[
+                    const SizedBox(height: 8),
+                    Row(
+                      key: const Key('lastReason'),
+                      children: [
+                        Icon(
+                          Icons.history_rounded,
+                          size: 18,
+                          color: _ink(Palette.secondaryText),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Last disconnect: $_lastReason',
+                            style: TextStyle(
+                              color: _ink(Palette.secondaryText),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                   // Once connected, stats sit in small cards; the exit country flag is on the route row.
                   if (_statusColor == seaGreen) ...[
                     const SizedBox(height: 12),
                     _statCards(),
+                    const SizedBox(height: 8),
+                    _connectedActions(),
+                    if (_paused) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'Paused: the VPN is off and apps use the normal internet. '
+                        'The core stays connected, so Resume is instant.',
+                        key: const Key('pausedWarning'),
+                        style: TextStyle(color: _ink(orange)),
+                      ),
+                    ],
                   ],
                   const SizedBox(height: 12),
                   _protocolMenu(busy),
@@ -1634,7 +1913,7 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     const gap = SizedBox(width: 8);
-    return Row(
+    final stats = Row(
       key: const Key('connectedStats'),
       children: [
         card(
@@ -1672,6 +1951,49 @@ class _HomePageState extends State<HomePage> {
           st == null ? '-' : '${st.ok}/${st.tries}',
           Palette.accent,
         ),
+      ],
+    );
+    if (!_vpn || _rxBps == null) return stats;
+    return Column(
+      children: [
+        stats,
+        Row(
+          key: const Key('trafficStats'),
+          children: [
+            card('Download', _rate(_rxBps), Palette.connected),
+            gap,
+            card('Upload', _rate(_txBps), Palette.accent),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _connectedActions() {
+    Widget action(Key key, IconData icon, String label, VoidCallback onTap) =>
+        Expanded(
+          child: OutlinedButton.icon(
+            key: key,
+            onPressed: onTap,
+            icon: Icon(icon, size: 18),
+            label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+        );
+    const gap = SizedBox(width: 8);
+    return Row(
+      children: [
+        action(const Key('pingTest'), Icons.speed_rounded, 'Ping', _pingTest),
+        if (_vpn) ...[
+          gap,
+          action(
+            const Key('pauseVpn'),
+            _paused ? Icons.play_arrow_rounded : Icons.pause_rounded,
+            _paused ? 'Resume' : 'Pause',
+            _togglePause,
+          ),
+        ],
+        gap,
+        action(const Key('newScan'), Icons.radar_rounded, 'New scan', _newScan),
       ],
     );
   }
@@ -1907,332 +2229,474 @@ class _HomePageState extends State<HomePage> {
     final busy = _ct != null;
 
     final theme = Theme.of(context);
-    Widget section(String title) => Padding(
-      padding: const EdgeInsets.fromLTRB(4, 24, 4, 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Divider(
-            color: theme.brightness == Brightness.dark
-                ? Colors.white
-                : theme.dividerColor,
-            height: 1,
+    // Collapsible section: the summary says what is set without opening it.
+    Widget group(
+      String title,
+      String summary,
+      List<Widget> children, {
+      bool expanded = false,
+    }) => Card(
+      margin: const EdgeInsets.only(top: 12),
+      clipBehavior: Clip.antiAlias,
+      child: ExpansionTile(
+        initiallyExpanded: expanded,
+        shape: const Border(),
+        collapsedShape: const Border(),
+        title: Text(
+          title,
+          style: TextStyle(
+            color: theme.colorScheme.primary,
+            fontWeight: FontWeight.w600,
           ),
-          const SizedBox(height: 16),
-          Text(
-            title,
-            style: TextStyle(
-              color: theme.colorScheme.primary,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ],
+        ),
+        subtitle: Text(summary, maxLines: 1, overflow: TextOverflow.ellipsis),
+        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
       ),
     );
+    final split = switch (_splitMode) {
+      'include' => 'Only ${_splitApps.length} app(s) use the VPN',
+      'exclude' => '${_splitApps.length} app(s) bypass the VPN',
+      _ => 'All apps use the VPN',
+    };
     return Scaffold(
       appBar: AppBar(title: const Text('Settings')),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
         children: [
-          if (widget.onThemeChanged case final onThemeChanged?) ...[
-            section('Appearance'),
-            SwitchListTile(
-              visualDensity: VisualDensity.standard,
-              title: const Text('Theme'),
-              subtitle: Text(widget.darkTheme ? 'Dark' : 'Light'),
-              value: widget.darkTheme,
-              onChanged: (dark) {
-                try {
-                  _saveSettings(darkTheme: dark);
-                } on FileSystemException {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Could not save theme.')),
-                  );
-                  return;
-                }
-                onThemeChanged(dark);
-              },
-            ),
-          ],
-          section('Connection'),
-          DropdownButtonFormField<String>(
-            key: ValueKey('psiphon-country-${_coreOptions.psiphonRegion}'),
-            initialValue: _coreOptions.psiphonRegion,
-            isExpanded: true,
-            decoration: const InputDecoration(
-              labelText: 'Psiphon server country',
-              border: OutlineInputBorder(),
-            ),
-            items: [
-              for (final country in psiphonCountries)
-                DropdownMenuItem(
-                  value: country.code,
-                  child: Text(country.label),
-                ),
-            ],
-            onChanged: (value) {
-              if (value == null) return;
-              try {
-                final saved = CoreOptions.savePsiphonRegion(Aether.dir, value);
-                setState(() => _coreOptions = saved);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Country saved. Reconnect to apply changes.'),
-                  ),
-                );
-              } catch (_) {
-                setState(() {});
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Could not save country. Please try again.'),
-                  ),
-                );
-              }
-            },
-          ),
-          const SizedBox(height: 12),
-          const Text(
-            'Saved automatically. Reconnect to apply changes. Applies only to Psiphon protocols. '
-            'Automatic lets Psiphon choose. In reverse modes (Psiphon + WARP), '
-            'this selects the Psiphon carrier country, not the final WARP exit. '
-            'This list is not a live server inventory; country availability is not guaranteed. '
-            'Explicit --psiphon-region arguments or AETHER_PSIPHON_REGION environment settings '
-            'in Core settings override this selector, including empty values.',
-          ),
-          if (_coreOptions.hasPsiphonRegionOverride)
-            const Text('An advanced Psiphon region override is active.'),
-          const SizedBox(height: 16),
-          ListTile(
-            leading: const Icon(Icons.low_priority_rounded),
-            title: const Text('Auto order'),
-            subtitle: Text(
-              Aether.autoOrder(
-                _connectMs,
-                _order,
-              ).take(3).map((p) => p.name).join(' > '),
-              overflow: TextOverflow.ellipsis,
-            ),
-            enabled: !busy,
-            onTap: _showAutoOrder,
-          ),
-          const SizedBox(height: 16),
-          const Text('Server search'),
-          const SizedBox(height: 8),
-          SegmentedButton<String>(
-            segments: const [
-              ButtonSegment(
-                value: 'turbo',
-                label: Text('Fast'),
-                tooltip: 'First server that answers',
-              ),
-              ButtonSegment(
-                value: 'balanced',
-                label: Text('Balanced'),
-                tooltip: 'Tries a few servers, keeps the fastest',
-              ),
-            ],
-            selected: {_scan},
-            onSelectionChanged: busy
-                ? null
-                : (v) {
-                    setState(() => _scan = v.first);
-                    _saveSettings();
-                  },
-          ),
-          const SizedBox(height: 16),
-          // Typed URLs are saved once valid; the menu offers well-known ones.
-          TextField(
-            controller: _testUrlText,
-            enabled: !busy,
-            keyboardType: TextInputType.url,
-            decoration: InputDecoration(
-              labelText: 'Delay test URL',
-              helperText: 'Used when Real delay test is on',
-              errorText: Aether.testUrlError(_testUrlText.text),
-              suffixIcon: PopupMenuButton<String>(
-                tooltip: 'Suggested URLs',
-                icon: const Icon(Icons.arrow_drop_down_rounded),
-                itemBuilder: (_) => [
-                  for (final u in Aether.testUrlSuggestions)
-                    PopupMenuItem(value: u, child: Text(u)),
-                ],
-                enabled: !busy,
-                onSelected: (u) {
-                  _testUrlText.text = Aether.testUrl = u;
-                  _saveSettings();
-                  setState(() {});
-                },
-              ),
-            ),
-            onChanged: (v) {
-              if (Aether.testUrlError(v) == null) {
-                Aether.testUrl = v.trim();
-                _saveSettings();
-              }
-              setState(() {});
-            },
-          ),
-          const SizedBox(height: 16),
-          const Text('Mode'),
-          const SizedBox(height: 8),
-          SegmentedButton<bool>(
-            segments: const [
-              ButtonSegment(
-                value: true,
-                label: Text('VPN (all apps)'),
-                tooltip: 'Full-device tunnel: every app goes through aether',
-              ),
-              ButtonSegment(
-                value: false,
-                label: Text('Proxy only'),
-                tooltip: 'No VPN: only apps set to the local proxy use aether',
-              ),
-            ],
-            selected: {_vpn},
-            onSelectionChanged: busy
-                ? null
-                : (v) {
-                    setState(() => _vpn = v.first);
-                    _saveSettings();
-                  },
-          ),
-          if (!_vpn) ...[
-            const SizedBox(height: 16),
-            Row(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
+            child: Row(
               children: [
-                Expanded(
-                  child: _portField(
-                    'HTTP port',
-                    _httpPortText,
-                    () => Aether.socksPort,
-                    (p) => Aether.httpPort = p,
-                    busy,
-                  ),
+                Icon(
+                  Icons.info_outline_rounded,
+                  size: 18,
+                  color: _ink(Palette.secondaryText),
                 ),
-                const SizedBox(width: 16),
+                const SizedBox(width: 8),
                 Expanded(
-                  child: _portField(
-                    'SOCKS5 port',
-                    _socksPortText,
-                    () => Aether.httpPort,
-                    (p) => Aether.socksPort = p,
-                    busy,
+                  child: Text(
+                    'Changes apply on the next connection.',
+                    style: TextStyle(color: _ink(Palette.secondaryText)),
                   ),
                 ),
               ],
             ),
-          ],
-          section('Advanced'),
-          ListTile(
-            leading: const Icon(Icons.tune_rounded),
-            title: const Text('Core settings'),
-            enabled: !busy,
-            onTap: _showCoreSettings,
           ),
-          ListTile(
-            leading: const Icon(Icons.keyboard_outlined),
-            title: const Text('Core input'),
-            subtitle: const Text('Send a sign-in code the core asks for'),
-            enabled: busy,
-            onTap: _sendCoreInput,
-          ),
-          ListTile(
-            leading: const Icon(Icons.info_outline_rounded),
-            title: const Text('Proxy info'),
-            onTap: _showProxyInfo,
-          ),
-          ListTile(
-            leading: const Icon(Icons.system_update_outlined),
-            title: const Text('Check for updates'),
-            onTap: () => _checkUpdates(interactive: true),
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            secondary: const Icon(Icons.receipt_long_outlined),
-            title: const Text('Show activity log'),
-            value: _showActivity,
-            onChanged: (value) {
-              setState(() => _showActivity = value);
-              _saveSettings();
-            },
-          ),
-          section('Diagnostics'),
-          Text(
-            'Reports stay on this device unless you copy them. Credentials and common tokens are redacted, and only recent activity is retained.',
-            style: TextStyle(color: _ink(Palette.secondaryText)),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              OutlinedButton.icon(
-                key: const Key('copyDiagnostics'),
-                onPressed: _copyDiagnosticReport,
-                icon: const Icon(Icons.copy_rounded),
-                label: const Text('Copy report'),
+          if (widget.onThemeChanged case final onThemeChanged?)
+            group(
+              'Appearance',
+              widget.darkTheme ? 'Dark' : 'Light',
+              expanded: true,
+              [
+                SwitchListTile(
+                  visualDensity: VisualDensity.standard,
+                  title: const Text('Theme'),
+                  subtitle: Text(widget.darkTheme ? 'Dark' : 'Light'),
+                  value: widget.darkTheme,
+                  onChanged: (dark) {
+                    try {
+                      _saveSettings(darkTheme: dark);
+                    } on FileSystemException {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Could not save theme.')),
+                      );
+                      return;
+                    }
+                    onThemeChanged(dark);
+                  },
+                ),
+              ],
+            ),
+          group(
+            'Connection',
+            '${_vpn ? 'VPN' : 'Proxy only'} · ${_scan == 'turbo' ? 'Fast' : 'Balanced'} search',
+            expanded: true,
+            [
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                key: ValueKey('psiphon-country-${_coreOptions.psiphonRegion}'),
+                initialValue: _coreOptions.psiphonRegion,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Psiphon server country',
+                  border: OutlineInputBorder(),
+                ),
+                items: [
+                  for (final country in psiphonCountries)
+                    DropdownMenuItem(
+                      value: country.code,
+                      child: Text(country.label),
+                    ),
+                ],
+                onChanged: (value) {
+                  if (value == null) return;
+                  try {
+                    final saved = CoreOptions.savePsiphonRegion(
+                      Aether.dir,
+                      value,
+                    );
+                    setState(() => _coreOptions = saved);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text(
+                          'Country saved. Reconnect to apply changes.',
+                        ),
+                      ),
+                    );
+                  } catch (_) {
+                    setState(() {});
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text(
+                          'Could not save country. Please try again.',
+                        ),
+                      ),
+                    );
+                  }
+                },
               ),
-              OutlinedButton.icon(
-                key: const Key('saveDiagnostics'),
-                onPressed: _saveDiagnosticReport,
-                icon: const Icon(Icons.save_alt_rounded),
-                label: const Text('Save locally'),
+              const SizedBox(height: 12),
+              const Text(
+                'Saved automatically. Reconnect to apply changes. Applies only to Psiphon protocols. '
+                'Automatic lets Psiphon choose. In reverse modes (Psiphon + WARP), '
+                'this selects the Psiphon carrier country, not the final WARP exit. '
+                'This list is not a live server inventory; country availability is not guaranteed. '
+                'Explicit --psiphon-region arguments or AETHER_PSIPHON_REGION environment settings '
+                'in Core settings override this selector, including empty values.',
               ),
-            ],
-          ),
-          if (_showActivity) ...[
-            section('Activity'),
-            Card(
-              clipBehavior: Clip.antiAlias,
-              child: SizedBox(
-                height: 320,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+              if (_coreOptions.hasPsiphonRegionOverride)
+                const Text('An advanced Psiphon region override is active.'),
+              const SizedBox(height: 16),
+              ListTile(
+                leading: const Icon(Icons.low_priority_rounded),
+                title: const Text('Auto order'),
+                subtitle: Text(
+                  Aether.autoOrder(
+                    _connectMs,
+                    _order,
+                  ).take(3).map((p) => p.name).join(' > '),
+                  overflow: TextOverflow.ellipsis,
+                ),
+                enabled: !busy,
+                onTap: _showAutoOrder,
+              ),
+              const SizedBox(height: 16),
+              const Text('Server search'),
+              const SizedBox(height: 8),
+              SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(
+                    value: 'turbo',
+                    label: Text('Fast'),
+                    tooltip: 'First server that answers',
+                  ),
+                  ButtonSegment(
+                    value: 'balanced',
+                    label: Text('Balanced'),
+                    tooltip: 'Tries a few servers, keeps the fastest',
+                  ),
+                ],
+                selected: {_scan},
+                onSelectionChanged: busy
+                    ? null
+                    : (v) {
+                        setState(() => _scan = v.first);
+                        _saveSettings();
+                      },
+              ),
+              const SizedBox(height: 16),
+              // Typed URLs are saved once valid; the menu offers well-known ones.
+              TextField(
+                controller: _testUrlText,
+                enabled: !busy,
+                keyboardType: TextInputType.url,
+                decoration: InputDecoration(
+                  labelText: 'Delay test URL',
+                  helperText: 'Used when Real delay test is on',
+                  errorText: Aether.testUrlError(_testUrlText.text),
+                  suffixIcon: PopupMenuButton<String>(
+                    tooltip: 'Suggested URLs',
+                    icon: const Icon(Icons.arrow_drop_down_rounded),
+                    itemBuilder: (_) => [
+                      for (final u in Aether.testUrlSuggestions)
+                        PopupMenuItem(value: u, child: Text(u)),
+                    ],
+                    enabled: !busy,
+                    onSelected: (u) {
+                      _testUrlText.text = Aether.testUrl = u;
+                      _saveSettings();
+                      setState(() {});
+                    },
+                  ),
+                ),
+                onChanged: (v) {
+                  if (Aether.testUrlError(v) == null) {
+                    Aether.testUrl = v.trim();
+                    _saveSettings();
+                  }
+                  setState(() {});
+                },
+              ),
+              const SizedBox(height: 16),
+              const Text('Mode'),
+              const SizedBox(height: 8),
+              SegmentedButton<bool>(
+                segments: const [
+                  ButtonSegment(
+                    value: true,
+                    label: Text('VPN (all apps)'),
+                    tooltip:
+                        'Full-device tunnel: every app goes through aether',
+                  ),
+                  ButtonSegment(
+                    value: false,
+                    label: Text('Proxy only'),
+                    tooltip:
+                        'No VPN: only apps set to the local proxy use aether',
+                  ),
+                ],
+                selected: {_vpn},
+                onSelectionChanged: busy
+                    ? null
+                    : (v) {
+                        setState(() => _vpn = v.first);
+                        _saveSettings();
+                      },
+              ),
+              if (!_vpn) ...[
+                const SizedBox(height: 16),
+                Row(
                   children: [
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: IconButton(
-                        tooltip: 'Clear activity',
-                        onPressed: _lines.isEmpty
-                            ? null
-                            : () => setState(() {
-                                _lines.clear();
-                                _diagnosticLog.clear();
-                              }),
-                        icon: const Icon(Icons.delete_outline_rounded),
+                    Expanded(
+                      child: _portField(
+                        'HTTP port',
+                        _httpPortText,
+                        () => Aether.socksPort,
+                        (p) => Aether.httpPort = p,
+                        busy,
                       ),
                     ),
+                    const SizedBox(width: 16),
                     Expanded(
-                      child: SelectionArea(
-                        child: ListView.builder(
-                          controller: _scroll,
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                          itemCount: _lines.isEmpty ? 1 : _lines.length,
-                          itemBuilder: (_, i) => Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: Text(
-                              _lines.isEmpty
-                                  ? 'Waiting for logs...'
-                                  : _lines[i].$1,
-                              style: TextStyle(
-                                color: _ink(
-                                  (_lines.isEmpty ? null : _lines[i].$2) ??
-                                      Palette.secondaryText,
+                      child: _portField(
+                        'SOCKS5 port',
+                        _socksPortText,
+                        () => Aether.httpPort,
+                        (p) => Aether.socksPort = p,
+                        busy,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+          group(
+            'Apps & sharing',
+            '$split · LAN sharing ${Aether.shareLan ? 'on' : 'off'}',
+            [
+              const Text('Split tunneling (VPN mode)'),
+              const SizedBox(height: 8),
+              SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(value: 'off', label: Text('All apps')),
+                  ButtonSegment(value: 'include', label: Text('Only selected')),
+                  ButtonSegment(
+                    value: 'exclude',
+                    label: Text('Bypass selected'),
+                  ),
+                ],
+                selected: {_splitMode},
+                onSelectionChanged: busy
+                    ? null
+                    : (v) {
+                        setState(() => _splitMode = v.first);
+                        _saveSettings();
+                      },
+              ),
+              ListTile(
+                key: const Key('chooseApps'),
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.apps_rounded),
+                title: const Text('Choose apps'),
+                subtitle: Text('${_splitApps.length} selected'),
+                enabled: !busy && _splitMode != 'off',
+                onTap: _pickApps,
+              ),
+              const Divider(),
+              SwitchListTile(
+                key: const Key('shareLan'),
+                contentPadding: EdgeInsets.zero,
+                secondary: const Icon(Icons.wifi_tethering_rounded),
+                title: const Text('Share proxy on local network'),
+                subtitle: const Text(
+                  'Other devices on your Wi-Fi or hotspot can use this phone\'s proxy. '
+                  'It has no password: anyone on the same network can use it.',
+                ),
+                value: Aether.shareLan,
+                onChanged: busy
+                    ? null
+                    : (v) {
+                        setState(() {
+                          Aether.shareLan = v;
+                          _lanAddresses = Aether.lanAddresses();
+                        });
+                        _saveSettings();
+                      },
+              ),
+              if (Aether.shareLan)
+                FutureBuilder<List<String>>(
+                  future: _lanAddresses,
+                  builder: (_, s) => Text(
+                    (s.data ?? const []).isEmpty
+                        ? 'No local network address found.'
+                        : [
+                            for (final ip in s.data!)
+                              'SOCKS5 $ip:${Aether.socksPort}  ·  HTTP $ip:${Aether.httpPort}',
+                          ].join('\n'),
+                  ),
+                ),
+            ],
+          ),
+          group('Advanced', 'Core settings, updates, activity log', [
+            ListTile(
+              leading: const Icon(Icons.tune_rounded),
+              title: const Text('Core settings'),
+              enabled: !busy,
+              onTap: _showCoreSettings,
+            ),
+            ListTile(
+              leading: const Icon(Icons.keyboard_outlined),
+              title: const Text('Core input'),
+              subtitle: const Text('Send a sign-in code the core asks for'),
+              enabled: busy,
+              onTap: _sendCoreInput,
+            ),
+            ListTile(
+              leading: const Icon(Icons.info_outline_rounded),
+              title: const Text('Proxy info'),
+              onTap: _showProxyInfo,
+            ),
+            ListTile(
+              leading: const Icon(Icons.system_update_outlined),
+              title: const Text('Check for updates'),
+              onTap: () => _checkUpdates(interactive: true),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              secondary: const Icon(Icons.receipt_long_outlined),
+              title: const Text('Show activity log'),
+              value: _showActivity,
+              onChanged: (value) {
+                setState(() => _showActivity = value);
+                _saveSettings();
+              },
+            ),
+          ]),
+          group('Data', 'Saved gateways, caches, WARP identity', [
+            ListTile(
+              key: const Key('clearCache'),
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.cleaning_services_outlined),
+              title: const Text('Clear cache'),
+              subtitle: const Text(
+                'Forget saved gateways and the Tor/Psiphon caches. Accounts stay.',
+              ),
+              enabled: !busy,
+              onTap: _clearCache,
+            ),
+            ListTile(
+              key: const Key('resetIdentity'),
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.key_off_outlined, color: _ink(red)),
+              title: const Text('Reset WARP identity'),
+              subtitle: const Text(
+                'Delete the WARP accounts; a new one is registered on the next connect.',
+              ),
+              enabled: !busy,
+              onTap: _resetIdentity,
+            ),
+          ]),
+          group('Diagnostics', 'Copy or save a redacted report', expanded: true, [
+            Text(
+              'Reports stay on this device unless you copy them. Credentials and common tokens are redacted, and only recent activity is retained.',
+              style: TextStyle(color: _ink(Palette.secondaryText)),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  key: const Key('copyDiagnostics'),
+                  onPressed: _copyDiagnosticReport,
+                  icon: const Icon(Icons.copy_rounded),
+                  label: const Text('Copy report'),
+                ),
+                OutlinedButton.icon(
+                  key: const Key('saveDiagnostics'),
+                  onPressed: _saveDiagnosticReport,
+                  icon: const Icon(Icons.save_alt_rounded),
+                  label: const Text('Save locally'),
+                ),
+              ],
+            ),
+          ]),
+          if (_showActivity)
+            group('Activity', '${_lines.length} line(s)', expanded: true, [
+              Card(
+                clipBehavior: Clip.antiAlias,
+                child: SizedBox(
+                  height: 320,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: IconButton(
+                          tooltip: 'Clear activity',
+                          onPressed: _lines.isEmpty
+                              ? null
+                              : () => setState(() {
+                                  _lines.clear();
+                                  _diagnosticLog.clear();
+                                }),
+                          icon: const Icon(Icons.delete_outline_rounded),
+                        ),
+                      ),
+                      Expanded(
+                        child: SelectionArea(
+                          child: ListView.builder(
+                            controller: _scroll,
+                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                            itemCount: _lines.isEmpty ? 1 : _lines.length,
+                            itemBuilder: (_, i) => Padding(
+                              padding: const EdgeInsets.only(bottom: 4),
+                              child: Text(
+                                _lines.isEmpty
+                                    ? 'Waiting for logs...'
+                                    : _lines[i].$1,
+                                style: TextStyle(
+                                  color: _ink(
+                                    (_lines.isEmpty ? null : _lines[i].$2) ??
+                                        Palette.secondaryText,
+                                  ),
+                                  fontFamily: 'monospace',
+                                  fontSize: 12,
+                                  height: 1.45,
                                 ),
-                                fontFamily: 'monospace',
-                                fontSize: 12,
-                                height: 1.45,
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
-          ],
+            ]),
         ],
       ),
     );
