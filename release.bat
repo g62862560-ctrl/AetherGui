@@ -1,7 +1,7 @@
 @echo off
 setlocal
 if "%~1"=="" (
-  echo Usage: release.bat X.Y.Z
+  echo Usage: release.bat X.Y.Z [--prerelease]
   exit /b 1
 )
 
@@ -16,5 +16,5 @@ set "ROOT=%~dp0"
 set "ROOT=/%ROOT:~0,1%%ROOT:~2%"
 set "ROOT=%ROOT:\=/%"
 
-"%BASH%" -lc "cd '%ROOT%' && ./release.sh %1"
+"%BASH%" -lc "cd '%ROOT%' && ./release.sh %1 %2"
 exit /b %errorlevel%

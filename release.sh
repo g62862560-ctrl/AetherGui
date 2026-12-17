@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Usage: ./release.sh 1.0.1
+# Usage: ./release.sh 1.0.1 [--prerelease]
 # Bumps the version of both apps, tests, builds the Windows zip and one Android APK per CPU, commits, tags vX.Y.Z,
 # and publishes a GitHub release. Check for updates in both apps compares against that tag.
 set -euo pipefail
 cd "$(dirname "$0")"
-v=${1:?usage: ./release.sh X.Y.Z}
+v=${1:?usage: ./release.sh X.Y.Z [--prerelease]}
+pre=${2:-}
 gh=$(command -v gh || echo "/c/Program Files/GitHub CLI/gh.exe")
 release_cert_sha256=94a974070556d47e18dfcb8a465fd8442a3e6a1750258a38856d4b306114f273
 fail() { echo "error: $*" >&2; exit 1; }
 
 [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "version must look like 1.0.1"
+[[ -z $pre || $pre == --prerelease ]] || fail "the only option is --prerelease"
 # Check the committed notes, independent of the checkout's line endings.
 notes=$(git show HEAD:flutter/assets/release_notes.txt)
 awk -v heading="## $v" '$0 == heading { found = 1 } END { exit !found }' <<< "$notes" || fail "add release notes for $v to flutter/assets/release_notes.txt"
@@ -49,5 +51,5 @@ git tag "v$v"
 git push origin HEAD "v$v"
 (cd "$out" && sha256sum AetherGui-* reports/apk-report.txt reports/sbom.cdx.json > SHA256SUMS.txt)
 # Keep verification reports and checksums locally; publish only installable downloads.
-"$gh" release create "v$v" "$out/AetherGui-$v-windows-x64.zip" "$out"/AetherGui-$v-android-*.apk --title "v$v" --generate-notes
+"$gh" release create "v$v" "$out/AetherGui-$v-windows-x64.zip" "$out"/AetherGui-$v-android-*.apk --title "v$v" --generate-notes $pre # a pre-release is not "latest", so in-app update checks skip it
 echo "Released v$v"
