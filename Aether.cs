@@ -41,6 +41,13 @@ record ExitInfo(string Ip, string CountryCode, string? Colo, int? LatencyMs, boo
 static class Aether
 {
     public const string DefaultTestUrl = "http://www.gstatic.com/generate_204";
+    public const int SniValidateMs = 12000;
+    // Independent providers make a tunnel check less dependent on one network's SNI or endpoint.
+    public static readonly string[] HealthCheckFallbackUrls =
+    [
+        "https://www.google.com/generate_204",
+        "http://www.msftconnecttest.com/connecttest.txt",
+    ];
     // Offered in Core settings; the user may also type any http(s) URL.
     public static readonly string[] TestUrlSuggestions =
     [
@@ -50,6 +57,10 @@ static class Aether
         "https://www.cloudflare.com/cdn-cgi/trace",
         "http://www.msftconnecttest.com/connecttest.txt",
     ];
+
+    public static IEnumerable<string> HealthCheckUrls(string selected) =>
+        new[] { selected.Trim() }.Concat(HealthCheckFallbackUrls)
+            .DistinctBy(url => new Uri(url).Host, StringComparer.OrdinalIgnoreCase);
     public const int GoodPingMs = 300, SlowPingMs = 800; // ping colors: below good green, below slow amber, else red
     private const int ConnectTimeoutMs = 10_000; // after the proxy is up, the internet test must pass within this
     // The core's own listeners; users and the system proxy use the mixed ProxyPort in front of them.
@@ -160,12 +171,14 @@ static class Aether
         new("WireGuard-in-MASQUE HTTP/2", "--gool --h2" + Warp),
     };
 
-    // Preferred Psiphon routes stay at the top of the main protocol list and fresh Auto order.
+    // Psiphon routes stay first; MASQUE over HTTP/2 with Psiphon leads the default Auto order.
     private static readonly string[] PreferredAutoPresets =
     [
         "MASQUE HTTP/2 → Psiphon",
         "MASQUE-in-MASQUE → Psiphon",
         "WARP-in-WARP → Psiphon",
+        "WireGuard → Psiphon",
+        "MASQUE HTTP/2",
     ];
 
     private static int PreferredPriority(string name)
@@ -260,11 +273,15 @@ static class Aether
                     long.Parse(m.Groups[4].Value), long.Parse(m.Groups[5].Value));
             });
 
-    // Worked first (best success rate, then fastest), untried next, only-failed last; ties keep their order (OrderBy is stable).
+    // Direct MASQUE HTTP/2 and the preferred Psiphon fallbacks lead unless only-failed; then worked first
+    // (best success rate, then fastest), untried next, only-failed last; ties keep their order (OrderBy is stable).
     public static int[] SortByStats(IEnumerable<int> order, IReadOnlyDictionary<int, ProtocolStat> stats)
     {
         int Group(int i) => stats.GetValueOrDefault(i) is not { Tries: > 0 } s ? 1 : s.Ok > 0 ? 0 : 2;
-        return [.. order.OrderBy(Group)
+        int Priority(int i) => PreferredPriority(Presets[i].Name) is var p && p < PreferredAutoPresets.Length ? p : PreferredAutoPresets.Length;
+        return [.. order.OrderBy(i => Group(i) == 2 ? 1 : 0)
+            .ThenBy(Priority)
+            .ThenBy(Group)
             .ThenByDescending(i => Group(i) == 0 ? stats[i].Ok / (double)stats[i].Tries : 0)
             .ThenBy(i => Group(i) == 0 ? stats[i].AvgMs : 0)];
     }
@@ -436,16 +453,63 @@ static class Aether
             throw new InvalidDataException("SHA-256 mismatch, download discarded");
     }
 
-    public static ProcessStartInfo CreateStartInfo(Preset p, CoreOptions options, string scan = "turbo", bool freshScan = false)
+    public static bool UsesMasque(Preset p) => p.Args.Split(' ')
+        .Any(a => a is "--masque" or "--mim" or "--masque-in-masque" or "--gool");
+
+    public static IReadOnlyList<string?> SniAttempts(Preset p, CoreOptions options, string? lastGood = null, HashSet<string>? tried = null,
+        IReadOnlyList<string>? suggestions = null)
+    {
+        if (!options.AutoMasqueSni || options.HasMasqueSniOverride || !UsesMasque(p)) return [null];
+        var names = SniCandidates(lastGood, options.MasqueSni, tried, suggestions: suggestions);
+        if (names.Count == 0 && tried is { Count: > 0 })
+        {
+            tried.Clear();
+            names = SniCandidates(lastGood, options.MasqueSni, suggestions: suggestions);
+        }
+        return names.Count == 0 ? [null] : names.Take(5).Cast<string?>().ToArray();
+    }
+
+    // Last known working name first, then custom names, then a shuffled suggestion list.
+    public static List<string> SniCandidates(string? lastGood, string configured = "", IReadOnlyCollection<string>? exclude = null, Random? random = null, IReadOnlyList<string>? suggestions = null)
+    {
+        exclude ??= [];
+        var list = new List<string>();
+        void Add(string name)
+        {
+            if (name.Length != 0 && !exclude.Contains(name) && !list.Contains(name)) list.Add(name);
+        }
+        var personal = CoreOptions.NormalizeMasqueSni(configured).Split(',', StringSplitOptions.RemoveEmptyEntries);
+        var last = CoreOptions.NormalizeMasqueSni(lastGood);
+        if (suggestions is null || suggestions.Contains(last) || personal.Contains(last)) Add(last);
+        foreach (var name in personal) Add(name);
+        var rest = (suggestions ?? CoreOptions.MasqueSniSuggestions).Where(n => !exclude.Contains(n) && !list.Contains(n)).ToList();
+        for (var i = rest.Count - 1; i > 0; i--)
+        {
+            var j = (random ?? Random.Shared).Next(i + 1);
+            (rest[i], rest[j]) = (rest[j], rest[i]);
+        }
+        list.AddRange(rest);
+        return list;
+    }
+
+    public static bool MasqueTunnelValidated(string line) =>
+        line.Contains("tunnel validated", StringComparison.Ordinal) &&
+        !line.Contains("wireguard tunnel validated", StringComparison.Ordinal);
+
+    public static ProcessStartInfo CreateStartInfo(Preset p, CoreOptions options, string scan = "turbo", bool freshScan = false, string? masqueSniOverride = null)
     {
         var args = p.Args.Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .Where(a => a is not ("--turbo" or "-4" or "--quick-reconnect")).ToList();
         bool tor = args.Contains("--tor"), psiphon = args.Contains("--psiphon");
         bool usesPsiphon = args.Any(a => a is "--psiphon" or "--psiphon-only" or "--psiphon-reverse");
+        bool usesMasque = args.Any(a => a is "--masque" or "--mim" or "--masque-in-masque" or "--gool");
         var region = CoreOptions.NormalizePsiphonRegion(options.PsiphonRegion);
+        var sni = CoreOptions.NormalizeMasqueSni(masqueSniOverride ?? options.MasqueSni);
         // Explicit expert arguments/environment retain precedence; never add a competing flag.
         if (usesPsiphon && region.Length != 0 && !options.HasPsiphonRegionOverride)
             args.AddRange(["--psiphon-region", region]);
+        if (usesMasque && sni.Length != 0 && !options.HasMasqueSniOverride)
+            args.AddRange(["--masque-sni", sni]);
         args.AddRange(options.Arguments);
         args.AddRange(["--bind", $"127.0.0.1:{(tor || psiphon ? InnerPort : SocksPort)}"]);
         if (tor) args.AddRange(["--tor-bind", $"127.0.0.1:{SocksPort}"]);
@@ -468,11 +532,11 @@ static class Aether
     }
 
     // Both listeners use the selected exit, including forward Tor/Psiphon modes.
-    public static Process? Start(Preset p, Action<string> log, CoreOptions options, string scan = "turbo", bool freshScan = false)
+    public static Process? Start(Preset p, Action<string> log, CoreOptions options, string scan = "turbo", bool freshScan = false, string? masqueSniOverride = null)
     {
         try
         {
-            var proc = new Process { StartInfo = CreateStartInfo(p, options, scan, freshScan) };
+            var proc = new Process { StartInfo = CreateStartInfo(p, options, scan, freshScan, masqueSniOverride) };
             try { proc.Start(); }
             catch { proc.Dispose(); throw; }
             _ = PumpOutputAsync(proc.StandardOutput, log);
@@ -544,19 +608,28 @@ static class Aether
     // and the proxy has been up for ConnectTimeoutMs without passing (tor opens its port long before it can carry traffic).
     // Without the internet test, isReady (the core's ready line, see ReadyMarker) must also pass.
     public static async Task<(bool Connected, int? DelayMs)> WaitConnectedAsync(
-        Process proc, int startupSecs, CancellationToken ct, bool realDelayTest = DefaultRealDelayTest, Func<bool>? isReady = null)
+        Process proc, int startupSecs, CancellationToken ct, bool realDelayTest = DefaultRealDelayTest,
+        Func<bool>? isReady = null, int? validationTimeoutMs = null, Func<bool>? validated = null,
+        Func<CancellationToken, Task<bool>>? firstPingFailed = null)
     {
         var sw = Stopwatch.StartNew();
         long? upAt = null;
         while (!proc.HasExited)
         {
             if (upAt is null && await PortOpenAsync(ct)) upAt = sw.ElapsedMilliseconds;
-            if (upAt is not null && !realDelayTest)
+            var tunnelValidated = validationTimeoutMs is null || validated?.Invoke() == true;
+            if (upAt is not null && tunnelValidated && !realDelayTest)
             {
-                if (isReady?.Invoke() ?? true) return (true, null);
+                if (isReady?.Invoke() ?? true)
+                {
+                    var failed = firstPingFailed is not null && await firstPingFailed(ct);
+                    ct.ThrowIfCancellationRequested();
+                    return (!failed && !proc.HasExited, null);
+                }
             }
-            else if (upAt is not null && await PingAsync(ct) is int ms) return (true, ms);
+            else if (upAt is not null && tunnelValidated && await PingAsync(ct) is int ms) return (true, ms);
             var t = sw.ElapsedMilliseconds;
+            if (!tunnelValidated && t > validationTimeoutMs) return (false, null);
             if (t > startupSecs * 1000 && (upAt is null || t - upAt > ConnectTimeoutMs)) return (false, null);
             await Task.Delay(500, ct);
         }
@@ -576,6 +649,19 @@ static class Aether
 
     // The core logs "[-] MASQUE tunnel ended: ...; reconnecting" (and similar) when a live tunnel drops.
     public static bool IsTunnelDrop(string line) => line.Contains("[-]") && line.Contains("reconnecting");
+
+    public static int? BusyCorePort(Preset p)
+    {
+        var ports = p.Args.Split(' ').Any(a => a is "--tor" or "--psiphon")
+            ? new[] { SocksPort, CoreHttpPort, InnerPort } : [SocksPort, CoreHttpPort];
+        foreach (var port in ports)
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
+            try { listener.Start(); }
+            catch (SocketException) { return port; }
+        }
+        return null;
+    }
 
     private static async Task<bool> PortOpenAsync(CancellationToken ct)
     {
@@ -624,7 +710,16 @@ static class Aether
     // Embedded flag image for a country the selector ships; null for others (the display falls back to text).
     public static Image? CountryFlag(string code) => Psiphon.Countries.FirstOrDefault(c => c.Code == code)?.Flag;
 
-    public static Task<int?> PingAsync(CancellationToken ct, bool slow = false) => PingAsync(slow ? SlowHttp : Http, TestUrl, ct);
+    public static async Task<int?> PingAsync(CancellationToken ct, bool slow = false)
+    {
+        var client = slow ? SlowHttp : Http;
+        foreach (var url in HealthCheckUrls(TestUrl))
+        {
+            if (await PingAsync(client, url, ct) is int ms) return ms;
+            ct.ThrowIfCancellationRequested();
+        }
+        return null;
+    }
 
     internal static async Task<int?> PingAsync(HttpClient client, string url, CancellationToken ct)
     {

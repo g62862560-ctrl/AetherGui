@@ -5,6 +5,13 @@ import 'package:aether_gui/aether.dart';
 import 'package:aether_gui/core_options.dart';
 
 void main() {
+  test('Persian punctuation separates pasted SNI domains', () {
+    expect(
+      CoreOptions.normalizeMasqueSni('a.example،b.example؛a.example'),
+      'a.example,b.example',
+    );
+  });
+
   setUp(() {
     Aether.lyrebird = '/native/liblyrebird.so';
     Aether.psiphon = '/native/libpsiphon.so';

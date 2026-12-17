@@ -53,8 +53,9 @@ void main() {
       dir.deleteSync(recursive: true);
     });
 
+    final proc = AetherProcess(process);
     final result = await Aether.waitConnected(
-      AetherProcess(process),
+      proc,
       1,
       Cancel(),
       null,
@@ -63,5 +64,40 @@ void main() {
 
     expect(result.$1, isTrue);
     expect(result.$2, isNull);
+
+    final unvalidated = await Aether.waitConnected(
+      proc, 30, Cancel(), null, false, () => true, 0, () => false,
+    ).timeout(const Duration(seconds: 2));
+    expect(unvalidated, (false, null), reason: 'ready cannot bypass validation');
+
+    final validated = await Aether.waitConnected(
+      proc, 30, Cancel(), null, false, () => true, 0, () => true,
+    ).timeout(const Duration(seconds: 2));
+    expect(validated, (true, null));
+
+    final noInternet = await Aether.waitConnected(
+      proc,
+      30,
+      Cancel(),
+      null,
+      false,
+      () => true,
+      0,
+      () => true,
+      () async => true,
+    ).timeout(const Duration(seconds: 2));
+    expect(noInternet, (false, null), reason: 'failed first probe rejects SNI');
+    final goodInternet = await Aether.waitConnected(
+      proc,
+      30,
+      Cancel(),
+      null,
+      false,
+      () => true,
+      0,
+      () => true,
+      () async => false,
+    ).timeout(const Duration(seconds: 2));
+    expect(goodInternet, (true, null));
   });
 }

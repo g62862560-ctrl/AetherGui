@@ -10,6 +10,71 @@ class CoreOptions {
   final Map<String, String> environment;
   final int startupSeconds;
   final String psiphonRegion;
+  final String masqueSni;
+  final bool autoMasqueSni;
+
+  // Working server names shared in the Telegram Aether guide (Iran); users may type others.
+  static const masqueSniSuggestions = [
+    'chatgpt.com',
+    'www.chatgpt.com',
+    'chat.openai.com',
+    'ws.chatgpt.com',
+    'android.chat.openai.com',
+    'tcr9i.chat.openai.com',
+    'chess.com',
+    'cloudflareinsights.com',
+    'grok.com',
+    'elsevier.com',
+    'qaraati.ir',
+    'iranva.ir',
+    'app.hubspot.com',
+    'masterwow.ir',
+    'ilovepdf.com',
+    'tgju.org',
+    'hcaptcha.com',
+    'github.com',
+    'sciencedirect.com',
+    'researchgate.net',
+    'hyundai.com',
+    'verizon.com',
+    'scopus.com',
+    'sourceforge.net',
+    'speedtest.net',
+    'npmjs.com',
+    'tandfonline.com',
+    'speedtest.org',
+    'yahoo.com',
+  ];
+
+  // Empty = core automatic; otherwise one or more valid domain names, comma separated.
+  static String normalizeMasqueSni(String? names) {
+    final list = <String>[];
+    for (final raw in (names ?? '').split(RegExp(r'[,،\s;؛]+'))) {
+      if (raw.trim().isEmpty) continue;
+      final name = raw.trim().toLowerCase().replaceFirst(
+        RegExp(r'^https?://'),
+        '',
+      ).split('/').first.replaceAll(RegExp(r'\.+$'), '');
+      final labels = name.split('.');
+      final valid =
+          name.length <= 253 &&
+          labels.length >= 2 &&
+          labels.every(
+            (l) =>
+                l.isNotEmpty &&
+                l.length <= 63 &&
+                !l.startsWith('-') &&
+                !l.endsWith('-') &&
+                RegExp(r'^[a-z0-9-]+$').hasMatch(l),
+          ) &&
+          RegExp(r'[a-z]').hasMatch(labels.last);
+      if (!valid) {
+        throw FormatException('Invalid MASQUE SNI name: $raw');
+      }
+      if (!list.contains(name)) list.add(name);
+    }
+    return list.join(',');
+  }
 
   static String normalizePsiphonRegion(String? region) {
     final code = (region ?? '').trim().toUpperCase();
@@ -27,11 +92,19 @@ class CoreOptions {
       ) ||
       environment.keys.any((k) => k.toUpperCase() == 'AETHER_PSIPHON_REGION');
 
+  bool get hasMasqueSniOverride =>
+      arguments.any(
+        (a) => a == '--masque-sni' || a.startsWith('--masque-sni='),
+      ) ||
+      environment.keys.any((k) => k.toUpperCase() == 'AETHER_MASQUE_SNI');
+
   const CoreOptions({
     this.arguments = const [],
     this.environment = const {},
     this.startupSeconds = 300,
     this.psiphonRegion = '',
+    this.masqueSni = '',
+    this.autoMasqueSni = true,
   });
 
   static const managedFlags = {
@@ -85,6 +158,8 @@ class CoreOptions {
     String environment,
     String timeout, {
     String? psiphonRegion,
+    String? masqueSni,
+    bool? autoMasqueSni,
   }) {
     final args = jsonDecode(arguments);
     final env = jsonDecode(environment);
@@ -124,13 +199,16 @@ class CoreOptions {
       environment: env.cast<String, String>(),
       startupSeconds: seconds,
       psiphonRegion: normalizePsiphonRegion(psiphonRegion),
+      masqueSni: normalizeMasqueSni(masqueSni),
+      autoMasqueSni: autoMasqueSni ?? true,
     );
   }
 
   bool get isConfigured =>
       arguments.isNotEmpty ||
       environment.isNotEmpty ||
-      psiphonRegion.isNotEmpty;
+      psiphonRegion.isNotEmpty ||
+      masqueSni.isNotEmpty;
   String get argumentsJson =>
       const JsonEncoder.withIndent('  ').convert(arguments);
   String get environmentJson =>
@@ -145,6 +223,8 @@ class CoreOptions {
       jsonEncode(data['environment']),
       '${data['startupSeconds']}',
       psiphonRegion: data['psiphonRegion'] as String?,
+      masqueSni: data['masqueSni'] as String?,
+      autoMasqueSni: data['autoMasqueSni'] as bool?,
     );
   }
 
@@ -153,6 +233,26 @@ class CoreOptions {
     environment: environment,
     startupSeconds: startupSeconds,
     psiphonRegion: normalizePsiphonRegion(region),
+    masqueSni: masqueSni,
+    autoMasqueSni: autoMasqueSni,
+  );
+
+  CoreOptions withMasqueSni(String sni) => CoreOptions(
+    arguments: arguments,
+    environment: environment,
+    startupSeconds: startupSeconds,
+    psiphonRegion: psiphonRegion,
+    masqueSni: normalizeMasqueSni(sni),
+    autoMasqueSni: autoMasqueSni,
+  );
+
+  CoreOptions withAutoMasqueSni(bool auto) => CoreOptions(
+    arguments: arguments,
+    environment: environment,
+    startupSeconds: startupSeconds,
+    psiphonRegion: psiphonRegion,
+    masqueSni: masqueSni,
+    autoMasqueSni: auto,
   );
 
   // Merge and write without yielding: independent settings owners cannot write
@@ -163,8 +263,23 @@ class CoreOptions {
     return options;
   }
 
+  static CoreOptions saveMasqueSni(String directory, String sni) {
+    final options = load(directory).withMasqueSni(sni);
+    options._writeSync(directory);
+    return options;
+  }
+
+  static CoreOptions saveAutoMasqueSni(String directory, bool auto) {
+    final options = load(directory).withAutoMasqueSni(auto);
+    options._writeSync(directory);
+    return options;
+  }
+
   CoreOptions saveAdvanced(String directory) {
-    final options = withPsiphonRegion(load(directory).psiphonRegion);
+    final saved = load(directory);
+    final options = withPsiphonRegion(
+      saved.psiphonRegion,
+    ).withMasqueSni(saved.masqueSni).withAutoMasqueSni(saved.autoMasqueSni);
     options._writeSync(directory);
     return options;
   }
@@ -176,6 +291,8 @@ class CoreOptions {
           'environment': environment,
           'startupSeconds': startupSeconds,
           'psiphonRegion': psiphonRegion,
+          'masqueSni': masqueSni,
+          'autoMasqueSni': autoMasqueSni,
         }),
         flush: true,
       );
@@ -187,6 +304,8 @@ class CoreOptions {
           'environment': environment,
           'startupSeconds': startupSeconds,
           'psiphonRegion': normalizePsiphonRegion(psiphonRegion),
+          'masqueSni': normalizeMasqueSni(masqueSni),
+          'autoMasqueSni': autoMasqueSni,
         }),
       )
       .then((_) {});

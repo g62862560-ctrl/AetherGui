@@ -134,6 +134,14 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
+      final diagnostics = find.text('Diagnostics');
+      await tester.scrollUntilVisible(
+        diagnostics,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(diagnostics);
+      await tester.pumpAndSettle();
       final copyReport = find.byKey(const Key('copyDiagnostics'));
       await tester.scrollUntilVisible(
         copyReport,
@@ -169,6 +177,8 @@ void main() {
         expect(report, isNot(contains('Another VPN took over')));
       }
 
+      await tester.pageBack();
+      await tester.pumpAndSettle();
       await tester.pageBack();
       await tester.pumpAndSettle();
       expect(find.bySemanticsLabel('Connect'), findsOneWidget);
@@ -319,7 +329,17 @@ void main() {
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       expect(find.byType(DropdownMenu<int>), findsNothing);
-      expect(find.text('Psiphon server country'), findsOneWidget);
+      expect(find.text('VPN & connection').hitTestable(), findsOneWidget);
+      expect(find.text('Psiphon server country'), findsNothing);
+      expect(find.byType(ExpansionTile), findsNothing);
+      await tester.scrollUntilVisible(
+        find.text('Connection'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Connection'));
+      await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.text('Auto order'),
         200,
@@ -328,17 +348,19 @@ void main() {
       expect(find.text('Auto order'), findsOneWidget);
       // Reset lives beside Auto order now that Home has one button.
       expect(find.byKey(const Key('resetOrderConnect')), findsOneWidget);
-      await tester.scrollUntilVisible(
-        find.text('Waiting for logs...'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      expect(find.text('Waiting for logs...'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('openActivity')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('SNI feed unavailable'), findsOneWidget);
+      expect(find.byKey(const Key('activityLog')), findsOneWidget);
       expect(tester.takeException(), isNull);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
 
+      await tester.pageBack();
+      await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.text('Advanced'),
-        -200,
+        200,
         scrollable: find.byType(Scrollable).first,
       );
       await tester.ensureVisible(find.text('Advanced'));

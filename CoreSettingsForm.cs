@@ -4,6 +4,8 @@ sealed class CoreSettingsForm : Form
 {
     public CoreOptions Options { get; private set; }
     private readonly ComboBox _psiphonRegion = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 290, AccessibleName = "Psiphon server country", DisplayMember = nameof(Psiphon.Country.Label) };
+    private readonly ComboBox _masqueSni = new() { DropDownStyle = ComboBoxStyle.DropDown, Width = 420, AccessibleName = "MASQUE server name (SNI)" };
+    private readonly CheckBox _autoMasqueSni = new() { Text = "Auto random SNI (last working first, then random)", AutoSize = true };
     private readonly TextBox _arguments = Editor();
     private readonly TextBox _environment = Editor();
     private readonly NumericUpDown _timeout = new() { Minimum = 30, Maximum = 3600, Width = 120 };
@@ -69,7 +71,8 @@ sealed class CoreSettingsForm : Form
         TextRenderer.DrawText(e.Graphics, country.Label, box.Font, text, fg);
     }
 
-    public CoreSettingsForm(CoreOptions options, IReadOnlyDictionary<int, int>? connectMs = null, int[]? menuOrder = null, IReadOnlyDictionary<int, ProtocolStat>? stats = null)
+    public CoreSettingsForm(CoreOptions options, IReadOnlyDictionary<int, int>? connectMs = null, int[]? menuOrder = null, IReadOnlyDictionary<int, ProtocolStat>? stats = null,
+        IReadOnlyList<string>? sniSuggestions = null)
     {
         Options = options;
         _stats = stats ?? new Dictionary<int, ProtocolStat>();
@@ -145,6 +148,19 @@ sealed class CoreSettingsForm : Form
             "Automatic adds no region override. Advanced --psiphon-region / AETHER_PSIPHON_REGION settings take precedence and are preserved. Custom configs may also specify a region.\n\n" +
             Psiphon.ExternalCountryNotice + "\n\nFlags are drawn from embedded images; Automatic is shown as a globe." });
         psiphonTab.Controls.Add(countryLayout);
+        var masqueTab = new TabPage("MASQUE SNI") { Padding = new Padding(12), BackColor = Palette.Background };
+        var masqueLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, AutoScroll = true };
+        masqueLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _masqueSni.Items.AddRange((sniSuggestions ?? CoreOptions.MasqueSniSuggestions).Cast<object>().ToArray());
+        _masqueSni.Text = options.MasqueSni;
+        _autoMasqueSni.Checked = options.AutoMasqueSni;
+        masqueLayout.Controls.Add(new Label { Text = "MASQUE server name (SNI)", AutoSize = true });
+        masqueLayout.Controls.Add(_masqueSni);
+        masqueLayout.Controls.Add(_autoMasqueSni);
+        masqueLayout.Controls.Add(new Label { AutoSize = true, Dock = DockStyle.Top, Text =
+            "Enter domains separated by commas, or leave blank for automatic choices.\n\n" +
+            "Auto tests up to five names per MASQUE protocol on each pass. Expert SNI overrides take precedence." });
+        masqueTab.Controls.Add(masqueLayout);
         // Under the tabs, so the one Save also saves the Auto order tab.
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom, Padding = new Padding(6) };
         var save = new Button { Text = "Save", AutoSize = true, MinimumSize = new Size(75, 23), Font = new Font("Segoe UI", 9F, FontStyle.Bold) }; // bold like the main window's primary button
@@ -153,11 +169,11 @@ sealed class CoreSettingsForm : Form
         save.Click += (_, _) => SaveOptions();
         reset.Click += (_, _) =>
         {
-            _psiphonRegion.SelectedIndex = 0; _arguments.Text = "[]"; _environment.Text = "{}"; _timeout.Value = 300;
+            _psiphonRegion.SelectedIndex = 0; _masqueSni.Text = ""; _autoMasqueSni.Checked = true; _arguments.Text = "[]"; _environment.Text = "{}"; _timeout.Value = 300;
             _port.Value = Aether.DefaultProxyPort; _testUrl.Text = Aether.DefaultTestUrl; ResetOrder();
         };
         buttons.Controls.AddRange([save, reset, cancel]);
-        settings.Controls.Add(layout); tabs.TabPages.AddRange([settings, orderTab, helpTab, psiphonTab]); Controls.AddRange([tabs, buttons]);
+        settings.Controls.Add(layout); tabs.TabPages.AddRange([settings, orderTab, helpTab, psiphonTab, masqueTab]); Controls.AddRange([tabs, buttons]);
         CancelButton = cancel;
         Shown += async (_, _) =>
         {
@@ -332,11 +348,12 @@ sealed class CoreSettingsForm : Form
         _checkedOrder = order;
         try
         {
-            var options = CoreOptions.Parse(_arguments.Text, _environment.Text, (int)_timeout.Value, (_psiphonRegion.SelectedItem as Psiphon.Country)?.Code);
+            var options = CoreOptions.Parse(_arguments.Text, _environment.Text, (int)_timeout.Value,
+                (_psiphonRegion.SelectedItem as Psiphon.Country)?.Code, _masqueSni.Text, _autoMasqueSni.Checked);
             options.Save(); Aether.ProxyPort = port; Aether.TestUrl = _testUrl.Text.Trim(); Aether.SavedOrder = order; Options = options; DialogResult = DialogResult.OK; Close();
         }
         catch (Exception ex) when (ex is System.Text.Json.JsonException or FormatException)
-        { MessageBox.Show(this, "Invalid JSON/settings. Use string arrays and string environment values; do not override managed protocols or ports.", Text); }
+        { MessageBox.Show(this, "Invalid JSON/settings: " + ex.Message, Text); }
         catch { MessageBox.Show(this, "Could not save settings to LocalAppData.", Text); }
     }
 }

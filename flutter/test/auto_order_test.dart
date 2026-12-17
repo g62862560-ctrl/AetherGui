@@ -36,18 +36,20 @@ void main() {
   });
 
   test(
-    'preferred Psiphon routes are first in the fresh default Auto order',
+    'Psiphon routes lead the fresh Auto order and MASQUE HTTP/2 follows',
     () {
       const preferred = [
         'MASQUE HTTP/2 → Psiphon',
         'MASQUE-in-MASQUE → Psiphon',
         'WARP-in-WARP → Psiphon',
+        'WireGuard → Psiphon',
+        'MASQUE HTTP/2',
       ];
       for (var run = 0; run < 20; run++) {
-        expect(Aether.autoOrder({}).take(3).map((p) => p.name), preferred);
+        expect(Aether.autoOrder({}).take(5).map((p) => p.name), preferred);
       }
       final failed = {index('MASQUE HTTP/2 → Psiphon'): -1};
-      expect(Aether.autoOrder(failed).take(3).map((p) => p.name), preferred);
+      expect(Aether.autoOrder(failed).take(5).map((p) => p.name), preferred);
     },
   );
 
@@ -63,10 +65,12 @@ void main() {
         'MASQUE HTTP/2 → Psiphon',
         'MASQUE-in-MASQUE → Psiphon',
         'WARP-in-WARP → Psiphon',
+        'WireGuard → Psiphon',
+        'MASQUE HTTP/2',
       ];
       for (var run = 0; run < 20; run++) {
         final order = Aether.autoOrder(past).map((p) => p.name).toList();
-        expect(order.take(3), preferred);
+        expect(order.take(5), preferred);
         expect(order.indexOf('MASQUE'), lessThan(order.indexOf('WireGuard')));
         expect(order.length, Aether.presets.where((p) => !p.manualOnly).length);
       }
@@ -160,6 +164,46 @@ void statsTests() {
         }),
       )[2]!.consecutiveFailures,
       2,
+    );
+  });
+
+  test('health checks include independent hosts after the selected URL', () {
+    expect(
+      Aether.healthCheckUrls('https://www.cloudflare.com/cdn-cgi/trace').map((u) => Uri.parse(u).host).toList(),
+      ['www.cloudflare.com', 'www.google.com', 'www.msftconnecttest.com'],
+    );
+    expect(Aether.healthCheckUrls('https://www.google.com/generate_204').length, 2);
+  });
+
+  test('preferred Psiphon routes lead stats unless cooling down', () {
+    final h2 = Aether.presets.indexWhere((p) => p.name == 'MASQUE HTTP/2');
+    final wiw = Aether.presets.indexWhere(
+      (p) => p.name == 'WARP-in-WARP → Psiphon',
+    );
+    final now = DateTime.now();
+    expect(
+      Aether.sortByStats(
+        [h2, wiw],
+        {
+          wiw: ProtocolStat(
+            ok: 3,
+            totalMs: 9000,
+            lastOk: now.millisecondsSinceEpoch ~/ 1000,
+          ),
+        },
+        now: now,
+      ).first,
+      wiw,
+    );
+    final dead = ProtocolStat()..recordOk(4);
+    dead.turnOkIntoFail(4);
+    expect(
+      Aether.sortByStats(
+        [wiw, h2],
+        {wiw: dead, h2: ProtocolStat(ok: 1)},
+        now: now,
+      ).first,
+      h2,
     );
   });
 

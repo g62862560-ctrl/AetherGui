@@ -173,6 +173,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('Server preferences'));
+      await tester.pumpAndSettle();
       expect(find.text('Psiphon server country'), findsOneWidget);
       expect(
         tester

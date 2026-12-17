@@ -26,6 +26,9 @@ public partial class Form1 : Form
     private static readonly string[] ScanModes = ["turbo", "balanced"]; // saved as an index into this
     private Dictionary<int, int> _connectMs = []; // last connection time by preset; -1 means failed
     private Dictionary<int, ProtocolStat> _stats = []; // history shown in Core settings > Auto order
+    private string _lastMasqueSni = "";
+    private readonly SniFeed _sniFeed;
+    private readonly CancellationTokenSource _feedStop = new();
 
     public Form1()
     {
@@ -36,6 +39,7 @@ public partial class Form1 : Form
         var updateChecksVersion = startupSettings?.GetValue("UpdateChecksVersion") as string;
         var updateChecks = startupSettings?.GetValue("UpdateChecks") as int? ?? 0;
         InitializeComponent();
+        _sniFeed = new SniFeed(Log);
         chkRealDelayTest.Checked = Aether.RealDelayTest;
         chkRealDelayTest.CheckedChanged += (_, _) => Aether.RealDelayTest = chkRealDelayTest.Checked;
         cboScan.Items.AddRange(["Fast: first server that answers", "Balanced: tries a few, keeps the fastest"]);
@@ -62,10 +66,12 @@ public partial class Form1 : Form
             numTrySeconds.Value = key?.GetValue("TrySeconds") is int seconds && seconds >= numTrySeconds.Minimum && seconds <= numTrySeconds.Maximum
                 ? seconds : Aether.FastSecs;
             _connectMs = Aether.ParseConnectMs(key?.GetValue("ConnectMs") as string);
-            if (key?.GetValue("OrderVersion") is not 3)
+            try { _lastMasqueSni = CoreOptions.NormalizeMasqueSni(key?.GetValue("LastMasqueSni") as string); }
+            catch (FormatException) { _lastMasqueSni = ""; }
+            if (key?.GetValue("OrderVersion") is not 5)
             {
                 Aether.SavedOrder = []; // apply the new preferred order once
-                SaveSetting("OrderVersion", 3);
+                SaveSetting("OrderVersion", 5);
             }
         }
         var autoOrder = Aether.AutoOrder(_connectMs, Aether.SavedOrder).Select(p => Array.IndexOf(Aether.Presets, p)).ToArray();
@@ -142,6 +148,7 @@ public partial class Form1 : Form
         };
         Shown += async (_, _) =>
         {
+            _ = ScheduleSniChecksAsync();
             var current = Aether.AppVersion;
             if (ReleaseNotes.ShouldShow(current, lastSeenVersion, hadSettings)) ShowReleaseNotes();
             if (IsDisposed || Disposing) return;
@@ -167,7 +174,7 @@ public partial class Form1 : Form
             await Task.Delay(StartupDelayMs);
             if (chkStartup.Checked && !_connection.IsRunning && btnConnect.Enabled) btnConnect_Click(null, EventArgs.Empty); // not while a core update installs
         };
-        FormClosing += (_, _) => { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; _connection.Disconnect(); TunMode.Disable(); KillProcess(); Psiphon.Kill(); SystemProxy.Disable(); };
+        FormClosing += (_, _) => { _feedStop.Cancel(); NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; _connection.Disconnect(); TunMode.Disable(); KillProcess(); Psiphon.Kill(); SystemProxy.Disable(); };
     }
 
     private static readonly Bitmap PsiphonIcon = new(typeof(Form1).Assembly.GetManifestResourceStream("psiphon.png")!);
@@ -226,7 +233,12 @@ public partial class Form1 : Form
         try
         {
             StartWatchdog();
-            await _connection.RunAsync(chosen, (p, ct) => ConnectAndMonitorAsync(p, scan, startupSeconds, ct),
+            var triedSnis = new Dictionary<Preset, HashSet<string>>();
+            await _connection.RunAsync(chosen, (p, ct) =>
+                {
+                    if (!triedSnis.TryGetValue(p, out var tried)) triedSnis[p] = tried = [];
+                    return ConnectAndMonitorAsync(p, scan, startupSeconds, tried, ct);
+                },
                 PrepareConnectionAsync, () => Aether.AutoOrder(_connectMs, Aether.SavedOrder),
                 next =>
                 {
@@ -331,6 +343,19 @@ public partial class Form1 : Form
         return now.Length != 0 && now != connectedOn;
     }
 
+    private async Task ScheduleSniChecksAsync()
+    {
+        await _sniFeed.CheckAsync(token: _feedStop.Token);
+        while (!_feedStop.IsCancellationRequested)
+        {
+            var delay = _sniFeed.NextCheck;
+            if (delay == TimeSpan.Zero) delay = TimeSpan.FromHours(6);
+            try { await Task.Delay(delay, _feedStop.Token); }
+            catch (OperationCanceledException) { return; }
+            await _sniFeed.CheckAsync(_connected, _feedStop.Token);
+        }
+    }
+
     private async Task<bool> PrepareConnectionAsync(CancellationToken ct)
     {
         SetStatus("Downloading aether...", Palette.Connecting);
@@ -350,10 +375,34 @@ public partial class Form1 : Form
     }
 
     // Returns when the preset fails to connect within the timeout, or after a connected session drops.
-    private async Task ConnectAndMonitorAsync(Preset p, string scan, int startupSeconds, CancellationToken ct)
+    private async Task ConnectAndMonitorAsync(Preset p, string scan, int startupSeconds, HashSet<string> tried, CancellationToken ct)
+    {
+        var names = Aether.SniAttempts(p, _coreOptions, _lastMasqueSni, tried, _sniFeed.PublishedNames);
+        for (var i = 0; i < names.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            await WaitForNetworkAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            if (names[i] is { } sni)
+                Log($"{p.Name}: trying SNI {sni} ({i + 1}/{names.Count}).", Palette.Connecting);
+            var result = await ConnectAttemptAsync(p, scan, startupSeconds, ct, names[i]);
+            ct.ThrowIfCancellationRequested();
+            if (result == AttemptResult.Done) return;
+            if (result == AttemptResult.Offline) { i--; continue; } // the same name once the network returns
+            if (names[i] is { } name)
+            {
+                tried.Add(name);
+                Log($"{p.Name}: SNI {name} failed.", Palette.Connecting);
+            }
+            if (i + 1 < names.Count) await Task.Delay(1000, ct);
+        }
+    }
+
+    private enum AttemptResult { Done, Failed, Offline }
+
+    private async Task<AttemptResult> ConnectAttemptAsync(Preset p, string scan, int startupSeconds, CancellationToken ct, string? activeSni)
     {
         ct.ThrowIfCancellationRequested();
-        await WaitForNetworkAsync(ct);
         Log($"Trying {p.Name}...");
         SetStatus($"Connecting: {p.Name}", Palette.Connecting);
         exitPanel.Visible = false;
@@ -364,31 +413,46 @@ public partial class Form1 : Form
             if (_process is not null)
                 throw new InvalidOperationException("Previous core has not exited; reconnect blocked.");
         }
+        if (Aether.BusyCorePort(p) is int busyPort)
+        {
+            Log($"Core port {busyPort} is in use. Close the other app before reconnecting.", Palette.Disconnected);
+            _connection.Disconnect();
+            ct.ThrowIfCancellationRequested();
+        }
         var readyMarker = Aether.ReadyMarker(p);
         bool coreReady = readyMarker is null, dropped = false;
+        var masqueValidated = false;
         // Remembered gateways just failed or dropped here: scan for a new one instead of retrying them.
         var presetIndex = Array.IndexOf(Aether.Presets, p);
         var freshScan = _droppedPreset == presetIndex || _connectMs.GetValueOrDefault(presetIndex) < 0;
         var proc = _process = Aether.Start(p, line =>
         {
             if (!coreReady && line.Contains(readyMarker!)) coreReady = true;
+            if (!masqueValidated && Aether.MasqueTunnelValidated(line)) masqueValidated = true;
             if (_connected && Aether.IsTunnelDrop(line)) dropped = true;
             Log(line);
-        }, _coreOptions, scan, freshScan);
-        if (proc is null) return;
+        }, _coreOptions, scan, freshScan, activeSni);
+        if (proc is null) return AttemptResult.Failed;
 
         var took = Stopwatch.StartNew();
         var realDelayTest = Aether.RealDelayTest;
-        var (connected, ms) = await Aether.WaitConnectedAsync(proc, startupSeconds, ct, realDelayTest, () => coreReady);
+        var (connected, ms) = await Aether.WaitConnectedAsync(proc, startupSeconds, ct, realDelayTest, () => coreReady,
+            activeSni is null ? null : Aether.SniValidateMs, () => masqueValidated,
+            activeSni is null ? null : token => FirstPingFailedAsync(token, requireInternet: true));
         var index = presetIndex;
         var stat = _stats.GetValueOrDefault(index) ?? new ProtocolStat(); // before this try
         RecordTry(index, stat.After(connected, took.ElapsedMilliseconds), connected ? (int)took.ElapsedMilliseconds : -1);
         if (!connected)
         {
-            if (Aether.NetworkSignature().Length == 0) _connection.Retry = p; // the network went away, not this protocol
+            if (Aether.NetworkSignature().Length == 0)
+            {
+                Log($"{p.Name}: network outage interrupted this attempt; retrying.", Palette.Connecting);
+                KillProcess();
+                return AttemptResult.Offline;
+            }
             Log(proc.HasExited ? $"{p.Name}: process exited." : $"{p.Name}: no internet, switching.");
             KillProcess();
-            return;
+            return AttemptResult.Failed;
         }
 
         ct.ThrowIfCancellationRequested();
@@ -396,6 +460,16 @@ public partial class Form1 : Form
         if (chkTun.Checked) await StartTunAsync(ct);
         ct.ThrowIfCancellationRequested();
         _connected = true;
+        _ = _sniFeed.CheckAsync(connected: true, token: _feedStop.Token);
+        if (activeSni is not null)
+        {
+            Log($"{p.Name}: SNI {activeSni} connected.", Palette.Connected);
+            if (_lastMasqueSni != activeSni)
+            {
+                _lastMasqueSni = activeSni;
+                SaveSetting("LastMasqueSni", activeSni);
+            }
+        }
         _droppedPreset = -1;
         _restart = null;
         _lastReason = null;
@@ -406,12 +480,12 @@ public partial class Form1 : Form
         SetStatus($"Connected: {p.Name}", Palette.Connected);
         var (verdict, verdictColor) = CoreSettingsForm.Verdict(_stats[index]);
         ShowHistory(index);
-        SetStat(statPing, "-", Palette.MutedText);
+        if (activeSni is null || realDelayTest) SetStat(statPing, "-", Palette.MutedText);
         statCards.Visible = true;
         Log($"{p.Name} on this device: {_stats[index].Summary}.", verdictColor);
         Log(realDelayTest
             ? $"Connected via {p.Name} in {took.Elapsed.TotalSeconds:0.0}s, delay {ms} ms."
-            : $"Connected via {p.Name} in {took.Elapsed.TotalSeconds:0.0}s; local proxy ready, internet not tested.");
+            : $"Connected via {p.Name} in {took.Elapsed.TotalSeconds:0.0}s; local proxy ready{(activeSni is null ? ", internet not tested" : "")}.");
         // The core's own psiphon modes already run Psiphon; a second one on top only slows it down.
         if (chkPsiphon.Checked && !p.Args.Contains("psiphon")) _ = StartPsiphonAsync(ct); // a download must not hold up the connection monitor below
         var noInternet = false;
@@ -419,7 +493,7 @@ public partial class Form1 : Form
         {
             UpdateProxyInfo();
             // One check right after connecting: an open local proxy alone does not prove the tunnel works.
-            Task<bool>? firstPing = FirstPingFailedAsync(ct);
+            Task<bool>? firstPing = activeSni is null ? FirstPingFailedAsync(ct) : null;
             while (!proc.HasExited)
             {
                 await Task.Delay(1000, ct);
@@ -433,7 +507,7 @@ public partial class Form1 : Form
                     {
                         RecordTry(index, stat.After(false, 0), -1); // replaces the success recorded above
                         ShowHistory(index);
-                        if (_protocolIndexes[cboProtocol.SelectedIndex] < 0) break; // Auto moves on
+                        if (_protocolIndexes[cboProtocol.SelectedIndex] < 0) break;
                         // The user picked this protocol: keep it, but say that it carries nothing.
                         noInternet = false;
                         Log($"{p.Name}: no internet through the tunnel. Pick another protocol or Auto.", Palette.Disconnected);
@@ -497,6 +571,7 @@ public partial class Form1 : Form
         }
         KillProcess();
         ShowLastReason();
+        return AttemptResult.Done;
     }
 
     private void RecordTry(int index, ProtocolStat stat, int connectMs)
@@ -514,7 +589,7 @@ public partial class Form1 : Form
 
     // The automatic ping after connecting, tried twice. True only when the tunnel itself carries nothing:
     // a missing network or a restart is not the protocol's failure.
-    private async Task<bool> FirstPingFailedAsync(CancellationToken ct)
+    private async Task<bool> FirstPingFailedAsync(CancellationToken ct, bool requireInternet = false)
     {
         SetStat(statPing, "testing", Palette.MutedText);
         try
@@ -527,7 +602,7 @@ public partial class Form1 : Form
                 return false;
             }
             SetStat(statPing, "timeout", PingColor(null));
-            return _restart is null && Aether.NetworkSignature().Length != 0;
+            return requireInternet || (_restart is null && Aether.NetworkSignature().Length != 0);
         }
         catch (OperationCanceledException) { return false; }
     }
@@ -604,7 +679,7 @@ public partial class Form1 : Form
     private void ShowCoreSettings()
     {
         if (_connection.IsRunning) return;
-        using var dialog = new CoreSettingsForm(_coreOptions, _connectMs, _protocolIndexes.Skip(1).ToArray(), _stats);
+        using var dialog = new CoreSettingsForm(_coreOptions, _connectMs, _protocolIndexes.Skip(1).ToArray(), _stats, _sniFeed.Names);
         dialog.OrderChanged += (menu, auto) => { Aether.SavedOrder = auto; RefreshProtocolMenu(menu); };
         StyleControls(dialog);
         if (dialog.ShowDialog(this) == DialogResult.OK)

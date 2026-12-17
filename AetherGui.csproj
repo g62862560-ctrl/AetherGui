@@ -23,5 +23,6 @@
     <EmbeddedResource Include="flutter/assets/psiphon.png" LogicalName="psiphon.png" />
     <EmbeddedResource Include="flags\*.png" />
     <EmbeddedResource Include="flutter/assets/release_notes.txt" LogicalName="release_notes.txt" />
+    <EmbeddedResource Include="sni.txt" LogicalName="sni.txt" Condition="Exists('sni.txt')" />
   </ItemGroup>
 </Project>

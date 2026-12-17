@@ -107,16 +107,10 @@ class _CoreSettingsPageState extends State<CoreSettingsPage> {
           child: ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              const Text('Expert options apply to all protocols.'),
+              const SizedBox(height: 8),
               const Text(
-                'Expert options apply to every selected protocol. Choose a manual protocol for protocol-specific options. Flags override environment variables. Unsupported combinations are reported by the core.',
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Protocol, proxy ports and bundled helper paths are app-managed. SO_MARK needs root; external helper executables must be packaged for Android. File paths must be accessible to the app.',
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Settings are saved in app-private storage, not encrypted. Avoid saving tokens on shared devices. Direct routes bypass the tunnel; Gateway may log browsing. Debug/trace logs may contain sensitive data.',
+                'Not encrypted. Debug logs may contain sensitive data.',
               ),
               const SizedBox(height: 16),
               TextField(
@@ -176,7 +170,7 @@ class _CoreSettingsPageState extends State<CoreSettingsPage> {
                 child: const Text('Reset fields to defaults'),
               ),
               const ExpansionTile(
-                title: Text('Feature examples'),
+                title: Text('CLI examples'),
                 children: [
                   Padding(
                     padding: EdgeInsets.all(16),

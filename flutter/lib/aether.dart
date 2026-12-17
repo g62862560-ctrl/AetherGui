@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 
@@ -152,6 +153,10 @@ class AetherProcess {
 class Aether {
   static const defaultTestUrl = 'http://www.gstatic.com/generate_204';
   // Offered in Settings; the user may also type any http(s) URL.
+  static const healthCheckFallbackUrls = [
+    'https://www.google.com/generate_204',
+    'http://www.msftconnecttest.com/connecttest.txt',
+  ];
   static const testUrlSuggestions = [
     defaultTestUrl,
     'http://cp.cloudflare.com/generate_204',
@@ -160,6 +165,14 @@ class Aether {
     'http://www.msftconnecttest.com/connecttest.txt',
   ];
   static var testUrl = defaultTestUrl;
+
+  static Iterable<String> healthCheckUrls(String selected) sync* {
+    final seen = <String>{};
+    for (final url in [selected.trim(), ...healthCheckFallbackUrls]) {
+      if (seen.add(Uri.parse(url).host.toLowerCase())) yield url;
+    }
+  }
+
   static const defaultRealDelayTest = false;
 
   // Missing or malformed settings keep the safe default; only an explicit 1 enables the test.
@@ -204,6 +217,7 @@ class Aether {
   static const _warp = '--turbo -4 --quick-reconnect';
   static const fastSecs =
       30; // default Auto attempt budget; slow Psiphon routes can also be included
+  static const sniValidateSecs = 12;
 
   // The protocol menu aether itself offers. Tor/Psiphon bootstrap slowly (tor tries 75s plainly, then bridges;
   // psiphon waits up to 180s), so they get longer startup budgets. Four Psiphon routes are in Auto by request.
@@ -497,11 +511,13 @@ class Aether {
   }
 
   // "v1.2.0" or "1.2.0+3" -> [1, 2, 0]; null if it is not a version.
-  // Preferred Psiphon routes stay at the top of a fresh Auto order.
+  // Psiphon routes stay first; MASQUE over HTTP/2 with Psiphon leads the default Auto order.
   static const _preferredAutoPresets = [
     'MASQUE HTTP/2 → Psiphon',
     'MASQUE-in-MASQUE → Psiphon',
     'WARP-in-WARP → Psiphon',
+    'WireGuard → Psiphon',
+    'MASQUE HTTP/2',
   ];
 
   static int _preferredPriority(String name) {
@@ -623,6 +639,13 @@ class Aether {
       final bCooling =
           (stats[b]?.cooldown(now: clock) ?? Duration.zero) > Duration.zero;
       if (aCooling != bCooling) return aCooling ? 1 : -1;
+      // Psiphon-first Auto routes lead unless cooling down.
+      final aPri = _preferredPriority(presets[a].name);
+      final bPri = _preferredPriority(presets[b].name);
+      final aPref = aPri < _preferredAutoPresets.length;
+      final bPref = bPri < _preferredAutoPresets.length;
+      if (aPref != bPref) return aPref ? -1 : 1;
+      if (aPref && aPri != bPri) return aPri.compareTo(bPri);
       final byScore = score(b).compareTo(score(a));
       return byScore != 0 ? byScore : pos[a]!.compareTo(pos[b]!);
     });
@@ -785,7 +808,87 @@ class Aether {
     return null;
   }
 
-  static List<String> launchArguments(Preset p, CoreOptions options) {
+  static bool presetUsesMasque(Preset p) => p.args
+      .split(' ')
+      .any(
+        (a) => const [
+          '--masque',
+          '--mim',
+          '--masque-in-masque',
+          '--gool',
+        ].contains(a),
+      );
+
+  static List<String?> sniAttempts(
+    Preset p,
+    CoreOptions options, [
+    String? lastGood,
+    Set<String>? tried,
+    List<String>? suggestions,
+  ]) {
+    if (!options.autoMasqueSni ||
+        options.hasMasqueSniOverride ||
+        !presetUsesMasque(p)) {
+      return [null];
+    }
+    var names = sniCandidates(
+      lastGood: lastGood,
+      configured: options.masqueSni,
+      exclude: tried ?? const [],
+      suggestions: suggestions,
+    );
+    if (names.isEmpty && tried != null && tried.isNotEmpty) {
+      tried.clear();
+      names = sniCandidates(
+        lastGood: lastGood,
+        configured: options.masqueSni,
+        suggestions: suggestions,
+      );
+    }
+    return names.isEmpty ? [null] : names.take(5).toList();
+  }
+
+  // Last known working name first, then custom names, then a shuffled suggestion list.
+  static List<String> sniCandidates({
+    String? lastGood,
+    String configured = '',
+    Iterable<String> exclude = const [],
+    Random? random,
+    List<String>? suggestions,
+  }) {
+    final list = <String>[];
+    void add(String name) {
+      if (name.isNotEmpty && !exclude.contains(name) && !list.contains(name)) {
+        list.add(name);
+      }
+    }
+
+    final personal = CoreOptions.normalizeMasqueSni(configured).split(',');
+    final last = CoreOptions.normalizeMasqueSni(lastGood);
+    if (suggestions == null || suggestions.contains(last) || personal.contains(last)) {
+      add(last);
+    }
+    for (final name in personal) {
+      add(name);
+    }
+    final rest =
+        (suggestions ?? CoreOptions.masqueSniSuggestions)
+            .where((n) => !exclude.contains(n) && !list.contains(n))
+            .toList()
+          ..shuffle(random ?? Random());
+    list.addAll(rest);
+    return list;
+  }
+
+  static bool masqueTunnelValidated(String line) =>
+      line.contains('tunnel validated') &&
+      !line.contains('wireguard tunnel validated');
+
+  static List<String> launchArguments(
+    Preset p,
+    CoreOptions options, {
+    String? masqueSniOverride,
+  }) {
     final args = p.args
         .split(' ')
         .where((a) => !['--turbo', '-4', '--quick-reconnect'].contains(a))
@@ -800,6 +903,17 @@ class Aether {
       ].contains(a),
     );
     final region = CoreOptions.normalizePsiphonRegion(options.psiphonRegion);
+    final usesMasque = args.any(
+      (a) => const [
+        '--masque',
+        '--mim',
+        '--masque-in-masque',
+        '--gool',
+      ].contains(a),
+    );
+    final sni = CoreOptions.normalizeMasqueSni(
+      masqueSniOverride ?? options.masqueSni,
+    );
     return [
       ...args,
       // Expert overrides retain precedence, including explicit empty values.
@@ -808,6 +922,10 @@ class Aether {
           !options.hasPsiphonRegionOverride) ...[
         '--psiphon-region',
         region,
+      ],
+      if (usesMasque && sni.isNotEmpty && !options.hasMasqueSniOverride) ...[
+        '--masque-sni',
+        sni,
       ],
       ...options.arguments,
       if (p.args.contains('--tor')) ...['--tor-pt', lyrebird],
@@ -884,11 +1002,12 @@ class Aether {
     String scan = 'turbo',
     ExitSink? onExit,
     bool freshScan = false,
+    String? masqueSniOverride,
   ]) async {
     try {
       final proc = await Process.start(
         exe,
-        launchArguments(p, options),
+        launchArguments(p, options, masqueSniOverride: masqueSniOverride),
         workingDirectory: dir,
         environment: {
           'HOME': dir,
@@ -947,6 +1066,9 @@ class Aether {
     Log? step,
     bool realDelayTest = defaultRealDelayTest,
     bool Function()? isReady,
+    int? validationTimeoutSecs,
+    bool Function()? validated,
+    Future<bool> Function()? firstPingFailed,
   ]) async {
     final sw = Stopwatch()..start();
     int? upAt;
@@ -960,13 +1082,24 @@ class Aether {
               : 'Local proxy ready; internet test disabled.',
         );
       }
-      if (upAt != null && !realDelayTest) {
-        if (isReady?.call() ?? true) return (true, null);
-      } else if (upAt != null) {
+      final tunnelValidated =
+          validationTimeoutSecs == null || validated?.call() == true;
+      if (upAt != null && tunnelValidated && !realDelayTest) {
+        if (isReady?.call() ?? true) {
+          final failed = firstPingFailed != null && await firstPingFailed();
+          ct.check();
+          return (!failed && !proc.exited, null);
+        }
+      } else if (upAt != null && tunnelValidated) {
         final ms = await ping(ct);
         if (ms != null) return (true, ms);
       }
       final t = sw.elapsedMilliseconds;
+      if (validationTimeoutSecs != null &&
+          !tunnelValidated &&
+          t > validationTimeoutSecs * 1000) {
+        return (false, null);
+      }
       if (t > startupSecs * 1000 &&
           (upAt == null || t - upAt > connectTimeoutMs))
         return (false, null);
@@ -1006,8 +1139,8 @@ class Aether {
     final http = HttpClient()
       ..findProxy = ((_) => 'PROXY 127.0.0.1:$httpPort')
       ..connectionTimeout = timeout;
-    Future<int?> get() async {
-      final req = await http.getUrl(Uri.parse(testUrl));
+    Future<int?> get(String url) async {
+      final req = await http.getUrl(Uri.parse(url));
       req.persistentConnection = false;
       final res = await req.close();
       await res.drain<void>();
@@ -1017,10 +1150,14 @@ class Aether {
 
     int? ms;
     try {
-      ms = await Future.any<int?>([
-        get().timeout(timeout),
-        ct._done.future.then<int?>((_) => null),
-      ]);
+      for (final url in healthCheckUrls(testUrl)) {
+        ms = await Future.any<int?>([
+          get(url).timeout(timeout),
+          ct._done.future.then<int?>((_) => null),
+        ]);
+        ct.check();
+        if (ms != null) break;
+      }
     } catch (_) {
       // A failed probe is represented by null, not a retained pending request.
     } finally {

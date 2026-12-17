@@ -19,6 +19,7 @@ import 'exit_info.dart';
 import 'palette.dart';
 import 'psiphon_countries.dart';
 import 'release_notes.dart';
+import 'sni_feed.dart';
 
 export 'palette.dart' show Palette;
 
@@ -100,6 +101,14 @@ class _HomePageState extends State<HomePage> {
   bool _vpnStartedBySession = false;
   bool _autoConnect = false;
   CoreOptions _coreOptions = const CoreOptions();
+  late final SniFeed _sniFeed = SniFeed(directory: Aether.dir);
+  List<String>? _sniSuggestions;
+  Future<void>? _sniRefresh;
+  Timer? _sniTimer;
+  String? _masqueSniError;
+  String _lastMasqueSni = '';
+  bool _attemptConnected = false;
+  bool _attemptOffline = false;
   int _preset = -1; // index into Aether.presets, -1 = Auto (rotate through all)
   int _trySeconds = Aether.fastSecs;
   String _scan = 'turbo'; // AETHER_SCAN: turbo or balanced
@@ -127,6 +136,7 @@ class _HomePageState extends State<HomePage> {
   final _httpPortText = TextEditingController(),
       _socksPortText = TextEditingController(),
       _testUrlText = TextEditingController(),
+      _masqueSniText = TextEditingController(),
       _trySecondsText = TextEditingController();
   // preset index -> ms its last connect took, -1 = failed; orders Auto
   var _connectMs = <int, int>{};
@@ -217,12 +227,18 @@ class _HomePageState extends State<HomePage> {
         RegExp(r'ConnectMs=(.*)').firstMatch(s)?.group(1),
       );
       _stats = Aether.parseStats(RegExp(r'Stats=(.*)').firstMatch(s)?.group(1));
-      _order = s.contains('OrderVersion=3')
+      _order = s.contains('OrderVersion=5')
           ? Aether.parseOrder(RegExp(r'AutoOrder=(.*)').firstMatch(s)?.group(1))
           : [];
-      _menuOrder = s.contains('OrderVersion=3')
+      _menuOrder = s.contains('OrderVersion=5')
           ? Aether.parseOrder(RegExp(r'MenuOrder=(.*)').firstMatch(s)?.group(1))
           : [];
+      final lastSni = RegExp(r'LastMasqueSni=(.*)').firstMatch(s)?.group(1);
+      if (lastSni != null) {
+        try {
+          _lastMasqueSni = CoreOptions.normalizeMasqueSni(lastSni);
+        } catch (_) {}
+      }
     } catch (_) {}
     try {
       _coreOptions = CoreOptions.load(Aether.dir);
@@ -246,6 +262,7 @@ class _HomePageState extends State<HomePage> {
     _httpPortText.text = '${Aether.httpPort}';
     _socksPortText.text = '${Aether.socksPort}';
     _testUrlText.text = Aether.testUrl;
+    _masqueSniText.text = _coreOptions.masqueSni;
     _trySecondsText.text = '$_trySeconds';
     // A stale core implies its VPN may still own native state. Without a session here that
     // TUN only black-holes the phone's traffic, so tear it down now rather than at the next connect.
@@ -257,6 +274,8 @@ class _HomePageState extends State<HomePage> {
         _logError('Could not stop the VPN left without a core.');
     });
     _saveSettings(); // persist the one-time Auto-order migration and defaults
+    _sniSuggestions = _sniFeed.readCache();
+    unawaited(_refreshSniFeed());
     _checkStartupUpdates(hadSettings);
     _launchAction(); // the app may have been opened by the tile, a shortcut or the widget
     if (_autoConnect) {
@@ -267,16 +286,62 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  void _scheduleSniCheck(Duration delay) {
+    _sniTimer?.cancel();
+    _sniTimer = Timer(delay, () {
+      unawaited(_refreshSniFeed(connected: _attemptConnected && _ct != null));
+    });
+  }
+
+  Future<void> _refreshSniFeed({bool connected = false}) async {
+    if (_sniRefresh != null) {
+      if (!connected) return;
+      await _sniRefresh;
+      if (!mounted || _sniRefresh != null || !_attemptConnected || _ct == null) {
+        return;
+      }
+    }
+    final delay = _sniFeed.nextCheck;
+    if (delay > Duration.zero) {
+      _scheduleSniCheck(delay);
+      return;
+    }
+    final refresh = () async {
+      final suggestions = await _sniFeed.refresh(
+        proxyPort: connected ? Aether.httpPort : null,
+      );
+      if (!mounted) return;
+      if (suggestions == null) {
+        _log('SNI feed unavailable; keeping the last good list.');
+      } else {
+        setState(() => _sniSuggestions = suggestions);
+        _log('SNI feed updated (${suggestions.length} names).');
+      }
+    }();
+    _sniRefresh = refresh;
+    try {
+      await refresh;
+    } finally {
+      if (identical(_sniRefresh, refresh)) _sniRefresh = null;
+      if (mounted) {
+        final delay = _sniFeed.nextCheck;
+        _scheduleSniCheck(delay == Duration.zero ? SniFeed.interval : delay);
+      }
+    }
+  }
+
   @override
   void dispose() {
     Aether.setVpnHandlers();
     _trafficTimer?.cancel();
+    _sniTimer?.cancel();
     _ct?.cancel();
     _killProcess();
     _scroll.dispose();
     _httpPortText.dispose();
     _socksPortText.dispose();
     _testUrlText.dispose();
+    _masqueSniText.dispose();
     _trySecondsText.dispose();
     _changes.dispose();
     _connection.dispose();
@@ -342,7 +407,10 @@ class _HomePageState extends State<HomePage> {
 
   // The automatic ping after connecting, tried twice. True only when the tunnel itself carries nothing:
   // a missing network, a pause, a restart or real downloads are not the protocol's failure.
-  Future<bool> _firstPingFailed(Cancel ct) async {
+  Future<bool> _firstPingFailed(
+    Cancel ct, {
+    bool requireInternet = false,
+  }) async {
     _setDelay('testing');
     try {
       for (var i = 0; i < 2; i++) {
@@ -355,6 +423,7 @@ class _HomePageState extends State<HomePage> {
         }
       }
       _setDelay('timeout');
+      if (requireInternet) return true;
       final recentData =
           DateTime.now().millisecondsSinceEpoch - _lastRxAt < 20000;
       return !recentData &&
@@ -576,7 +645,8 @@ class _HomePageState extends State<HomePage> {
     'AutoOrder=${_order.join(',')}\n'
     'MenuOrder=${_menuOrder.join(',')}\n'
     'Stats=${Aether.formatStats(_stats)}\n'
-    'OrderVersion=3\n'
+    'LastMasqueSni=$_lastMasqueSni\n'
+    'OrderVersion=5\n'
     'TrySeconds=$_trySeconds\n'
     'SplitMode=$_splitMode\nSplitApps=${_splitApps.join(',')}\n'
     'ShareLan=${Aether.shareLan ? 1 : 0}\n',
@@ -626,6 +696,7 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _run(Cancel ct) async {
     final untried = <Preset>[];
+    final triedSnis = <Preset, Set<String>>{};
     var chosen = _preset;
     try {
       if (!File(Aether.exe).existsSync())
@@ -651,38 +722,77 @@ class _HomePageState extends State<HomePage> {
           }
         }
         final p = untried.removeAt(0);
-        if (!await _stopAttempt(ct: ct)) {
-          _connection.transition(
-            ConnectionPhase.error,
-            message: 'The previous VPN session could not be released.',
-            reconnectAvailable: true,
-          );
-          return;
-        }
-        final attempt = _attempt = Cancel(ct);
-        try {
-          if (_nextRequested) attempt.cancel();
-          await _connectAndMonitor(
-            p,
-            _trySeconds, // the user's limit, for a picked protocol too
-            attempt,
-          );
-          await attempt.delay(1000);
-          final retry = _retryPreset;
-          if (retry != null) untried.insert(0, retry);
-        } on Cancelled {
-          if (ct.isCancelled) rethrow;
-          if (!await _stopAttempt(ct: ct)) return;
-          if (chosen >= 0)
-            chosen = Aether.nextPresetIndex(Aether.presets.indexOf(p));
-          _step(
-            'Next protocol: ${chosen < 0 ? 'Auto order' : Aether.presets[chosen].name}.',
-            orange,
-          );
-        } finally {
-          _attempt = null;
-          _nextRequested = false;
-          _retryPreset = null;
+        final tried = triedSnis[p] ??= <String>{};
+        final names = Aether.sniAttempts(
+          p,
+          _coreOptions,
+          _lastMasqueSni,
+          tried,
+          _sniSuggestions,
+        );
+        // One null means the core or the user decides.
+        for (var i = 0; i < names.length; i++) {
+          final sni = names[i];
+          if (!await _stopAttempt(ct: ct)) {
+            _connection.transition(
+              ConnectionPhase.error,
+              message: 'The previous VPN session could not be released.',
+              reconnectAvailable: true,
+            );
+            return;
+          }
+          final attempt = _attempt = Cancel(ct);
+          try {
+            if (_nextRequested) attempt.cancel();
+            attempt.check();
+            if (sni != null) {
+              _step('${p.name}: trying SNI $sni (${i + 1}/${names.length}).');
+            }
+            await _connectAndMonitor(
+              p,
+              _trySeconds, // the user's limit, for a picked protocol too
+              attempt,
+              sni: sni,
+            );
+            await attempt.delay(1000);
+            if (_attemptOffline) {
+              _step(
+                '${p.name}: network outage; retrying ${sni == null ? 'this route' : 'SNI $sni'}.',
+                orange,
+              );
+              while (!await Aether.networkAvailable()) {
+                await attempt.delay(2000);
+              }
+              attempt.check();
+              i--; // the same name once the network returns
+              continue;
+            }
+            if (!_attemptConnected && sni != null) {
+              tried.add(sni);
+              _step('${p.name}: SNI $sni failed.', orange);
+            }
+            final retry = _retryPreset;
+            if (retry != null) {
+              untried.insert(0, retry);
+              break;
+            }
+            if (_attemptConnected) break;
+          } on Cancelled {
+            if (ct.isCancelled) rethrow;
+            if (!await _stopAttempt(ct: ct)) return;
+            if (chosen >= 0)
+              chosen = Aether.nextPresetIndex(Aether.presets.indexOf(p));
+            _step(
+              'Next protocol: ${chosen < 0 ? 'Auto order' : Aether.presets[chosen].name}.',
+              orange,
+            );
+            break;
+          } finally {
+            attempt.cancel();
+            _attempt = null;
+            _nextRequested = false;
+            _retryPreset = null;
+          }
         }
       }
     } on Cancelled {
@@ -706,20 +816,28 @@ class _HomePageState extends State<HomePage> {
   Future<void> _connectAndMonitor(
     Preset p,
     int startupSeconds,
-    Cancel ct,
-  ) async {
+    Cancel ct, {
+    String? sni,
+  }) async {
     ct.check();
     _exitInfo = null;
+    var masqueValidated = false;
+    _attemptConnected = false;
+    _attemptOffline = false;
     _step('Trying ${p.name}...');
     _route = p.name;
     _setStatus('Connecting: ${p.name}', orange);
-    var coreFailed = false, portConflict = false;
+    var coreFailed = false;
+    final session = _ct!;
     final readyMarker = Aether.readyMarker(p);
     var coreReady = readyMarker == null;
     var dropped = false, datastoreFailed = false;
     void coreLog(String line) {
       if (Aether.isDatastoreFailure(line)) datastoreFailed = true;
       if (!coreReady && line.contains(readyMarker!)) coreReady = true;
+      if (!masqueValidated && Aether.masqueTunnelValidated(line)) {
+        masqueValidated = true;
+      }
       if (_statusColor == seaGreen && Aether.isTunnelDrop(line)) dropped = true;
       final progress = Aether.torBootstrapProgress(line);
       if (!ct.isCancelled &&
@@ -738,8 +856,7 @@ class _HomePageState extends State<HomePage> {
       final port = Aether.busyPort(error);
       if (port != null &&
           (port == Aether.socksPort || port == Aether.httpPort)) {
-        portConflict = true;
-        _portInUse(port, _ct!);
+        _portInUse(port, session);
       } else if (mounted) {
         setState(() => _error = '${p.name}: $error');
         _addStep('${p.name}: core reported an error.', red);
@@ -752,19 +869,21 @@ class _HomePageState extends State<HomePage> {
     final helpers = await Aether.stopHelpers();
     if (helpers > 0)
       _log('Lifecycle: stopped $helpers leftover Psiphon/Tor helper(s).');
-    var portsFree = false;
+    int? blockedPort;
     for (var i = 0; i < 25; i++) {
       ct.check();
-      portsFree =
-          await Aether.portFree(Aether.socksPort) &&
-          await Aether.portFree(Aether.httpPort);
-      if (portsFree) break;
+      blockedPort = !await Aether.portFree(Aether.socksPort)
+          ? Aether.socksPort
+          : !await Aether.portFree(Aether.httpPort)
+          ? Aether.httpPort
+          : null;
+      if (blockedPort == null) break;
       await ct.delay(200);
     }
-    if (!portsFree) {
-      _logError('Previous core still owns a proxy port; retry blocked.');
-      _addStep('Previous core did not release its proxy ports.', red);
-      return;
+    if (blockedPort != null) {
+      ct.check();
+      unawaited(_portInUse(blockedPort, _ct!));
+      throw Cancelled();
     }
 
     ct.check();
@@ -780,6 +899,7 @@ class _HomePageState extends State<HomePage> {
       _scan,
       _onExit,
       freshScan,
+      sni,
     );
     ct.check();
     if (proc == null) {
@@ -832,23 +952,30 @@ class _HomePageState extends State<HomePage> {
       _step,
       realDelayTest,
       () => coreReady,
+      sni == null || sni.isEmpty ? null : Aether.sniValidateSecs,
+      () => masqueValidated,
+      sni == null || sni.isEmpty
+          ? null
+          : () => _firstPingFailed(ct, requireInternet: true),
     );
-    if (portConflict) {
-      await _stopAttempt(ct: ct); // says nothing about this preset
-      return;
-    }
+    session.check();
+    ct.check();
     final tookMs = took.elapsedMilliseconds;
     final stat = _stats.putIfAbsent(
       Aether.presets.indexOf(p),
       () => ProtocolStat(),
     );
     if (connected) {
+      _attemptConnected = true;
+      unawaited(_refreshSniFeed(connected: true));
       stat.recordOk(tookMs);
     } else {
       stat.recordFail();
     }
     _rankAfterTry(presetIndex, connected ? tookMs : -1);
     if (!connected) {
+      _attemptOffline = !await Aether.networkAvailable();
+      ct.check();
       final failure = proc.exited
           ? '${p.name}: process exited.'
           : '${p.name}: no internet, switching.';
@@ -876,7 +1003,7 @@ class _HomePageState extends State<HomePage> {
     _step(
       realDelayTest
           ? 'Connected via ${p.name} in ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)}s, delay $ms ms.'
-          : 'Connected via ${p.name} in ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)}s; local proxy ready, internet not tested.',
+          : 'Connected via ${p.name} in ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)}s; local proxy ready${sni == null ? ', internet not tested' : ''}.',
       seaGreen,
     );
     _step(
@@ -905,12 +1032,21 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     if (_vpn) _startTraffic();
+    if (sni != null) {
+      _step('${p.name}: SNI $sni connected.', seaGreen);
+      if (sni != _lastMasqueSni) {
+        _lastMasqueSni = sni;
+        _saveSettings();
+      }
+    }
     final slow = Aether.isSlowRoute(p);
     final probeTimeout = Duration(seconds: slow ? 15 : 3);
     var noInternet = false;
     if (!realDelayTest) {
       // One check right after connecting: an open local proxy alone does not prove the tunnel works.
-      unawaited(_firstPingFailed(ct).then((failed) => noInternet = failed));
+      if (sni == null) {
+        unawaited(_firstPingFailed(ct).then((failed) => noInternet = failed));
+      }
       while (!proc.exited) {
         await ct.delay(1000);
         if (_restartNow) break;
@@ -1100,7 +1236,37 @@ class _HomePageState extends State<HomePage> {
         builder: (_) => CoreSettingsPage(options: _coreOptions),
       ),
     );
-    if (mounted && options != null) setState(() => _coreOptions = options);
+    if (mounted && options != null) {
+      setState(() {
+        _coreOptions = options;
+        _masqueSniText.text = options.masqueSni;
+        _masqueSniError = null;
+      });
+    }
+  }
+
+  void _saveMasqueSni(String value) {
+    String? error;
+    try {
+      _coreOptions = CoreOptions.saveMasqueSni(Aether.dir, value);
+    } on FormatException catch (e) {
+      error = e.message;
+    } catch (_) {
+      error = 'Could not save MASQUE SNI.';
+    }
+    if (mounted) setState(() => _masqueSniError = error);
+  }
+
+  void _setAutoMasqueSni(bool value) {
+    try {
+      final saved = CoreOptions.saveAutoMasqueSni(Aether.dir, value);
+      setState(() => _coreOptions = saved);
+    } catch (_) {
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save auto SNI setting.')),
+      );
+    }
   }
 
   Future<void> _showAutoOrder() async {
@@ -1367,9 +1533,13 @@ class _HomePageState extends State<HomePage> {
         _lines.removeRange(0, _lines.length - _diagnosticLog.maxLines);
       }
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scroll.hasClients) _scroll.jumpTo(_scroll.position.maxScrollExtent);
-    });
+    // Don't pull readers away from older entries when new messages arrive.
+    if (_scroll.hasClients && _scroll.position.extentAfter < 48) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scroll.hasClients)
+          _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      });
+    }
   }
 
   String _diagnosticReport() => buildDiagnosticReport(
@@ -2253,500 +2423,625 @@ class _HomePageState extends State<HomePage> {
     },
   );
 
-  Widget _settingsPage(BuildContext context) {
-    final busy = _ct != null;
-
-    final theme = Theme.of(context);
-    // Collapsible section: the summary says what is set without opening it.
-    Widget group(
-      String title,
-      String summary,
-      List<Widget> children, {
-      bool expanded = false,
-    }) => Card(
-      margin: const EdgeInsets.only(top: 12),
-      clipBehavior: Clip.antiAlias,
-      child: ExpansionTile(
-        initiallyExpanded: expanded,
-        shape: const Border(),
-        collapsedShape: const Border(),
-        title: Text(
-          title,
-          style: TextStyle(
-            color: theme.colorScheme.primary,
-            fontWeight: FontWeight.w600,
-          ),
+  void _openActivity() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ListenableBuilder(
+          listenable: _changes,
+          builder: (context, _) => _activityPage(context),
         ),
-        subtitle: Text(summary, maxLines: 1, overflow: TextOverflow.ellipsis),
-        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-        expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
-        children: children,
       ),
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scroll.hasClients) _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    });
+  }
+
+  Widget _activityPage(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: const Text('Activity'),
+      actions: [
+        TextButton.icon(
+          key: const Key('clearActivity'),
+          onPressed: _lines.isEmpty
+              ? null
+              : () => setState(() {
+                  _lines.clear();
+                  _diagnosticLog.clear();
+                }),
+          icon: const Icon(Icons.delete_outline_rounded),
+          label: const Text('Clear'),
+        ),
+      ],
+    ),
+    body: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+          child: Text(
+            'Clearing activity also clears the diagnostic log.',
+            style: TextStyle(color: _ink(Palette.secondaryText)),
+          ),
+        ),
+        Expanded(
+          child: SelectionArea(
+            child: ListView.builder(
+              key: const Key('activityLog'),
+              controller: _scroll,
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              itemCount: _lines.isEmpty ? 1 : _lines.length,
+              itemBuilder: (_, i) => Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  _lines.isEmpty ? 'Waiting for logs...' : _lines[i].$1,
+                  style: TextStyle(
+                    color: _ink(
+                      (_lines.isEmpty ? null : _lines[i].$2) ??
+                          Palette.secondaryText,
+                    ),
+                    fontFamily: 'monospace',
+                    fontSize: 12,
+                    height: 1.45,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _settingsPage(BuildContext context, {_Setting? section}) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    Widget category(_Setting item, String summary) => ListTile(
+      leading: Icon(item.icon, color: colors.primary),
+      title: Text(item.title),
+      subtitle: Text(summary),
+      trailing: const Icon(Icons.chevron_right_rounded, size: 20),
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => ListenableBuilder(
+            listenable: _changes,
+            builder: (context, _) => _settingsPage(context, section: item),
+          ),
+        ),
+      ),
+    );
+
+    Widget group(String label, List<Widget> rows) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
+          child: Semantics(
+            header: true,
+            child: Text(
+              label,
+              style: theme.textTheme.labelLarge?.copyWith(
+                color: colors.primary,
+              ),
+            ),
+          ),
+        ),
+        Card(
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
+          child: Column(children: rows),
+        ),
+      ],
+    );
+
     final split = switch (_splitMode) {
-      'include' => 'Only ${_splitApps.length} app(s) use the VPN',
-      'exclude' => '${_splitApps.length} app(s) bypass the VPN',
-      _ => 'All apps use the VPN',
+      'include' => 'VPN only for ${_splitApps.length} selected',
+      'exclude' => '${_splitApps.length} bypass VPN',
+      _ => 'All apps',
     };
     return Scaffold(
-      appBar: AppBar(title: const Text('Settings')),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.info_outline_rounded,
-                  size: 18,
-                  color: _ink(Palette.secondaryText),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Changes apply on the next connection.',
-                    style: TextStyle(color: _ink(Palette.secondaryText)),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          if (widget.onThemeChanged case final onThemeChanged?)
-            group(
-              'Appearance',
-              widget.darkTheme ? 'Dark' : 'Light',
-              expanded: true,
-              [
-                SwitchListTile(
-                  visualDensity: VisualDensity.standard,
-                  title: const Text('Theme'),
-                  subtitle: Text(widget.darkTheme ? 'Dark' : 'Light'),
-                  value: widget.darkTheme,
-                  onChanged: (dark) {
-                    try {
-                      _saveSettings(darkTheme: dark);
-                    } on FileSystemException {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Could not save theme.')),
-                      );
-                      return;
-                    }
-                    onThemeChanged(dark);
-                  },
-                ),
-              ],
-            ),
-          group(
-            'Connection',
-            '${_vpn ? 'VPN' : 'Proxy only'} · ${_scan == 'turbo' ? 'Fast' : 'Balanced'} search',
-            expanded: true,
-            [
-              const SizedBox(height: 8),
-              DropdownButtonFormField<String>(
-                key: ValueKey('psiphon-country-${_coreOptions.psiphonRegion}'),
-                initialValue: _coreOptions.psiphonRegion,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  labelText: 'Psiphon server country',
-                  border: OutlineInputBorder(),
-                ),
-                items: [
-                  for (final country in psiphonCountries)
-                    DropdownMenuItem(
-                      value: country.code,
-                      child: Text(country.label),
-                    ),
-                ],
-                onChanged: (value) {
-                  if (value == null) return;
-                  try {
-                    final saved = CoreOptions.savePsiphonRegion(
-                      Aether.dir,
-                      value,
-                    );
-                    setState(() => _coreOptions = saved);
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text(
-                          'Country saved. Reconnect to apply changes.',
-                        ),
-                      ),
-                    );
-                  } catch (_) {
-                    setState(() {});
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text(
-                          'Could not save country. Please try again.',
-                        ),
-                      ),
-                    );
-                  }
-                },
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Saved automatically. Reconnect to apply changes. Applies only to Psiphon protocols. '
-                'Automatic lets Psiphon choose. In reverse modes (Psiphon + WARP), '
-                'this selects the Psiphon carrier country, not the final WARP exit. '
-                'This list is not a live server inventory; country availability is not guaranteed. '
-                'Explicit --psiphon-region arguments or AETHER_PSIPHON_REGION environment settings '
-                'in Core settings override this selector, including empty values.',
-              ),
-              if (_coreOptions.hasPsiphonRegionOverride)
-                const Text('An advanced Psiphon region override is active.'),
-              const SizedBox(height: 16),
-              ListTile(
-                leading: const Icon(Icons.low_priority_rounded),
-                title: const Text('Auto order'),
-                subtitle: Text(
-                  Aether.autoOrder(
-                    _connectMs,
-                    _order,
-                  ).take(3).map((p) => p.name).join(' > '),
-                  overflow: TextOverflow.ellipsis,
-                ),
-                enabled: !busy,
-                onTap: _showAutoOrder,
-              ),
-              ListTile(
-                key: const Key('resetOrderConnect'),
-                leading: const Icon(Icons.restart_alt_rounded),
-                title: const Text('Reset order and connect'),
-                subtitle: const Text(
-                  'Forget learned speeds and the saved order, then connect with Auto',
-                ),
-                enabled: !busy,
-                onTap: () {
-                  Navigator.pop(context);
-                  _resetOrderAndConnect();
-                },
-              ),
-              const SizedBox(height: 16),
-              const Text('Server search'),
-              const SizedBox(height: 8),
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(
-                    value: 'turbo',
-                    label: Text('Fast'),
-                    tooltip: 'First server that answers',
-                  ),
-                  ButtonSegment(
-                    value: 'balanced',
-                    label: Text('Balanced'),
-                    tooltip: 'Tries a few servers, keeps the fastest',
-                  ),
-                ],
-                selected: {_scan},
-                onSelectionChanged: busy
-                    ? null
-                    : (v) {
-                        setState(() => _scan = v.first);
-                        _saveSettings();
-                      },
-              ),
-              const SizedBox(height: 16),
-              // Typed URLs are saved once valid; the menu offers well-known ones.
-              TextField(
-                controller: _testUrlText,
-                enabled: !busy,
-                keyboardType: TextInputType.url,
-                decoration: InputDecoration(
-                  labelText: 'Delay test URL',
-                  helperText: 'Used when Real delay test is on',
-                  errorText: Aether.testUrlError(_testUrlText.text),
-                  suffixIcon: PopupMenuButton<String>(
-                    tooltip: 'Suggested URLs',
-                    icon: const Icon(Icons.arrow_drop_down_rounded),
-                    itemBuilder: (_) => [
-                      for (final u in Aether.testUrlSuggestions)
-                        PopupMenuItem(value: u, child: Text(u)),
-                    ],
-                    enabled: !busy,
-                    onSelected: (u) {
-                      _testUrlText.text = Aether.testUrl = u;
-                      _saveSettings();
-                      setState(() {});
-                    },
-                  ),
-                ),
-                onChanged: (v) {
-                  if (Aether.testUrlError(v) == null) {
-                    Aether.testUrl = v.trim();
-                    _saveSettings();
-                  }
-                  setState(() {});
-                },
-              ),
-              const SizedBox(height: 16),
-              const Text('Mode'),
-              const SizedBox(height: 8),
-              SegmentedButton<bool>(
-                segments: const [
-                  ButtonSegment(
-                    value: true,
-                    label: Text('VPN (all apps)'),
-                    tooltip:
-                        'Full-device tunnel: every app goes through aether',
-                  ),
-                  ButtonSegment(
-                    value: false,
-                    label: Text('Proxy only'),
-                    tooltip:
-                        'No VPN: only apps set to the local proxy use aether',
-                  ),
-                ],
-                selected: {_vpn},
-                onSelectionChanged: busy
-                    ? null
-                    : (v) {
-                        setState(() => _vpn = v.first);
-                        _saveSettings();
-                      },
-              ),
-              if (!_vpn) ...[
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Expanded(
-                      child: _portField(
-                        'HTTP port',
-                        _httpPortText,
-                        () => Aether.socksPort,
-                        (p) => Aether.httpPort = p,
-                        busy,
-                      ),
-                    ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: _portField(
-                        'SOCKS5 port',
-                        _socksPortText,
-                        () => Aether.httpPort,
-                        (p) => Aether.socksPort = p,
-                        busy,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ],
-          ),
-          group(
-            'Startup & background',
-            'Auto-connect ${_autoConnect ? 'on' : 'off'} · Kill switch · Battery',
-            _startupTiles(),
-          ),
-          group(
-            'Apps & sharing',
-            '$split · LAN sharing ${Aether.shareLan ? 'on' : 'off'}',
-            [
-              const Text('Split tunneling (VPN mode)'),
-              const SizedBox(height: 8),
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(value: 'off', label: Text('All apps')),
-                  ButtonSegment(value: 'include', label: Text('Only selected')),
-                  ButtonSegment(
-                    value: 'exclude',
-                    label: Text('Bypass selected'),
-                  ),
-                ],
-                selected: {_splitMode},
-                onSelectionChanged: busy
-                    ? null
-                    : (v) {
-                        setState(() => _splitMode = v.first);
-                        _saveSettings();
-                      },
-              ),
-              ListTile(
-                key: const Key('chooseApps'),
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.apps_rounded),
-                title: const Text('Choose apps'),
-                subtitle: Text('${_splitApps.length} selected'),
-                enabled: !busy && _splitMode != 'off',
-                onTap: _pickApps,
-              ),
-              const Divider(),
-              SwitchListTile(
-                key: const Key('shareLan'),
-                contentPadding: EdgeInsets.zero,
-                secondary: const Icon(Icons.wifi_tethering_rounded),
-                title: const Text('Share proxy on local network'),
-                subtitle: const Text(
-                  'Other devices on your Wi-Fi or hotspot can use this phone\'s proxy. '
-                  'It has no password: anyone on the same network can use it.',
-                ),
-                value: Aether.shareLan,
-                onChanged: busy
-                    ? null
-                    : (v) {
-                        setState(() {
-                          Aether.shareLan = v;
-                          _lanAddresses = Aether.lanAddresses();
-                        });
-                        _saveSettings();
-                      },
-              ),
-              if (Aether.shareLan)
-                FutureBuilder<List<String>>(
-                  future: _lanAddresses,
-                  builder: (_, s) => Text(
-                    (s.data ?? const []).isEmpty
-                        ? 'No local network address found.'
-                        : [
-                            for (final ip in s.data!)
-                              'SOCKS5 $ip:${Aether.socksPort}  ·  HTTP $ip:${Aether.httpPort}',
-                          ].join('\n'),
-                  ),
-                ),
-            ],
-          ),
-          group('Advanced', 'Core settings, updates, activity log', [
-            ListTile(
-              leading: const Icon(Icons.tune_rounded),
-              title: const Text('Core settings'),
-              enabled: !busy,
-              onTap: _showCoreSettings,
-            ),
-            ListTile(
-              leading: const Icon(Icons.keyboard_outlined),
-              title: const Text('Core input'),
-              subtitle: const Text('Send a sign-in code the core asks for'),
-              enabled: busy,
-              onTap: _sendCoreInput,
-            ),
-            ListTile(
-              leading: const Icon(Icons.info_outline_rounded),
-              title: const Text('Proxy info'),
-              onTap: _showProxyInfo,
-            ),
-            ListTile(
-              leading: const Icon(Icons.system_update_outlined),
-              title: const Text('Check for updates'),
-              onTap: () => _checkUpdates(interactive: true),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              secondary: const Icon(Icons.receipt_long_outlined),
-              title: const Text('Show activity log'),
-              value: _showActivity,
-              onChanged: (value) {
-                setState(() => _showActivity = value);
-                _saveSettings();
-              },
-            ),
-          ]),
-          group('Data', 'Saved gateways, caches, WARP identity', [
-            ListTile(
-              key: const Key('clearCache'),
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.cleaning_services_outlined),
-              title: const Text('Clear cache'),
-              subtitle: const Text(
-                'Forget saved gateways and the Tor/Psiphon caches. Accounts stay.',
-              ),
-              enabled: !busy,
-              onTap: _clearCache,
-            ),
-            ListTile(
-              key: const Key('resetIdentity'),
-              contentPadding: EdgeInsets.zero,
-              leading: Icon(Icons.key_off_outlined, color: _ink(red)),
-              title: const Text('Reset WARP identity'),
-              subtitle: const Text(
-                'Delete the WARP accounts; a new one is registered on the next connect.',
-              ),
-              enabled: !busy,
-              onTap: _resetIdentity,
-            ),
-          ]),
-          group('Diagnostics', 'Copy or save a redacted report', expanded: true, [
-            Text(
-              'Reports stay on this device unless you copy them. Credentials and common tokens are redacted, and only recent activity is retained.',
-              style: TextStyle(color: _ink(Palette.secondaryText)),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                OutlinedButton.icon(
-                  key: const Key('copyDiagnostics'),
-                  onPressed: _copyDiagnosticReport,
-                  icon: const Icon(Icons.copy_rounded),
-                  label: const Text('Copy report'),
-                ),
-                OutlinedButton.icon(
-                  key: const Key('saveDiagnostics'),
-                  onPressed: _saveDiagnosticReport,
-                  icon: const Icon(Icons.save_alt_rounded),
-                  label: const Text('Save locally'),
-                ),
-              ],
-            ),
-          ]),
+      appBar: AppBar(
+        title: Text(section?.title ?? 'Settings'),
+        actions: [
           if (_showActivity)
-            group('Activity', '${_lines.length} line(s)', expanded: true, [
-              Card(
-                clipBehavior: Clip.antiAlias,
-                child: SizedBox(
-                  height: 320,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: IconButton(
-                          tooltip: 'Clear activity',
-                          onPressed: _lines.isEmpty
-                              ? null
-                              : () => setState(() {
-                                  _lines.clear();
-                                  _diagnosticLog.clear();
-                                }),
-                          icon: const Icon(Icons.delete_outline_rounded),
-                        ),
-                      ),
-                      Expanded(
-                        child: SelectionArea(
-                          child: ListView.builder(
-                            controller: _scroll,
-                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                            itemCount: _lines.isEmpty ? 1 : _lines.length,
-                            itemBuilder: (_, i) => Padding(
-                              padding: const EdgeInsets.only(bottom: 4),
-                              child: Text(
-                                _lines.isEmpty
-                                    ? 'Waiting for logs...'
-                                    : _lines[i].$1,
-                                style: TextStyle(
-                                  color: _ink(
-                                    (_lines.isEmpty ? null : _lines[i].$2) ??
-                                        Palette.secondaryText,
-                                  ),
-                                  fontFamily: 'monospace',
-                                  fontSize: 12,
-                                  height: 1.45,
-                                ),
-                              ),
+            TextButton.icon(
+              key: const Key('openActivity'),
+              onPressed: _openActivity,
+              icon: const Icon(Icons.receipt_long_outlined),
+              label: const Text('Activity'),
+            ),
+        ],
+      ),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: ListTileTheme.merge(
+              minLeadingWidth: 24,
+              horizontalTitleGap: 12,
+              contentPadding: section == null
+                  ? const EdgeInsets.symmetric(horizontal: 12)
+                  : EdgeInsets.zero,
+              titleTextStyle: theme.textTheme.titleSmall,
+              subtitleTextStyle: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                children: section != null
+                    ? _settingsControls(context, section)
+                    : [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+                          child: Text(
+                            'Connection changes apply after reconnecting.',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colors.onSurfaceVariant,
                             ),
                           ),
                         ),
-                      ),
-                    ],
-                  ),
-                ),
+                        group('VPN & connection', [
+                          category(
+                            _Setting.servers,
+                            'Psiphon country · MASQUE names',
+                          ),
+                          category(
+                            _Setting.connection,
+                            '${_vpn ? 'VPN' : 'Proxy only'} · ${_scan == 'turbo' ? 'Fast' : 'Balanced'} search',
+                          ),
+                          category(
+                            _Setting.startup,
+                            'Auto-connect · Kill switch · Battery',
+                          ),
+                          category(
+                            _Setting.sharing,
+                            '$split · LAN sharing ${Aether.shareLan ? 'on' : 'off'}',
+                          ),
+                        ]),
+                        group('Tools', [
+                          category(
+                            _Setting.advanced,
+                            'Core settings · Updates',
+                          ),
+                          category(_Setting.data, 'Cache · WARP identity'),
+                          category(
+                            _Setting.diagnostics,
+                            'Copy or save a redacted report',
+                          ),
+                        ]),
+                        if (widget.onThemeChanged case final onThemeChanged?)
+                          group('Appearance', [
+                            SwitchListTile(
+                              secondary: const Icon(
+                                Icons.brightness_6_outlined,
+                              ),
+                              title: const Text('Theme'),
+                              subtitle: Text(
+                                widget.darkTheme ? 'Dark' : 'Light',
+                              ),
+                              value: widget.darkTheme,
+                              onChanged: (dark) {
+                                try {
+                                  _saveSettings(darkTheme: dark);
+                                } on FileSystemException {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('Could not save theme.'),
+                                    ),
+                                  );
+                                  return;
+                                }
+                                onThemeChanged(dark);
+                              },
+                            ),
+                          ]),
+                      ],
               ),
-            ]),
-        ],
+            ),
+          ),
+        ),
       ),
     );
   }
+
+  List<Widget> _settingsControls(BuildContext context, _Setting section) {
+    final busy = _ct != null;
+    return [
+      if (section == _Setting.servers) ...[
+        const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          key: ValueKey('psiphon-country-${_coreOptions.psiphonRegion}'),
+          initialValue: _coreOptions.psiphonRegion,
+          isExpanded: true,
+          decoration: const InputDecoration(
+            labelText: 'Psiphon server country',
+            border: OutlineInputBorder(),
+          ),
+          items: [
+            for (final country in psiphonCountries)
+              DropdownMenuItem(value: country.code, child: Text(country.label)),
+          ],
+          onChanged: (value) {
+            if (value == null) return;
+            try {
+              final saved = CoreOptions.savePsiphonRegion(Aether.dir, value);
+              setState(() => _coreOptions = saved);
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Country saved. Reconnect to apply changes.'),
+                ),
+              );
+            } catch (_) {
+              setState(() {});
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Could not save country. Please try again.'),
+                ),
+              );
+            }
+          },
+        ),
+        const SizedBox(height: 12),
+        const Text(
+          'Psiphon only; reconnect to apply. In Psiphon + WARP this selects the carrier, not the final WARP exit. '
+          'Availability is not guaranteed. Core settings can override this choice.',
+        ),
+        if (_coreOptions.hasPsiphonRegionOverride)
+          const Text('An advanced Psiphon region override is active.'),
+        const SizedBox(height: 16),
+        TextField(
+          key: const Key('masqueSniField'),
+          controller: _masqueSniText,
+          enabled: !busy,
+          autocorrect: false,
+          enableSuggestions: false,
+          keyboardType: TextInputType.multiline,
+          minLines: 1,
+          maxLines: 4,
+          decoration: InputDecoration(
+            labelText: 'MASQUE server names (SNI)',
+            helperText:
+                'One or more domains, separated by commas, spaces, or new lines. Blank = automatic.',
+            helperMaxLines: 3,
+            errorText: _masqueSniError,
+            errorMaxLines: 3,
+            suffixIcon: PopupMenuButton<String>(
+              tooltip: 'Suggested MASQUE server names',
+              icon: const Icon(Icons.arrow_drop_down_rounded),
+              enabled: !busy,
+              itemBuilder: (_) => [
+                for (final name
+                    in _sniSuggestions ?? CoreOptions.masqueSniSuggestions)
+                  PopupMenuItem(value: name, child: Text(name)),
+              ],
+              onSelected: (name) {
+                final current = _masqueSniText.text;
+                try {
+                  final names = CoreOptions.normalizeMasqueSni(
+                    '$current,$name',
+                  );
+                  _masqueSniText.text = names;
+                  _saveMasqueSni(names);
+                } on FormatException catch (e) {
+                  setState(() => _masqueSniError = e.message);
+                }
+              },
+            ),
+          ),
+          onChanged: _saveMasqueSni,
+        ),
+        if (_coreOptions.hasMasqueSniOverride)
+          const Text('An advanced MASQUE SNI override is active.'),
+        SwitchListTile(
+          key: const Key('autoMasqueSniSwitch'),
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Automatic SNI'),
+          subtitle: const Text('Up to 5 names per MASQUE protocol.'),
+          value: _coreOptions.autoMasqueSni,
+          onChanged: busy ? null : _setAutoMasqueSni,
+        ),
+      ],
+      if (section == _Setting.connection) ...[
+        ListTile(
+          leading: const Icon(Icons.low_priority_rounded),
+          title: const Text('Auto order'),
+          subtitle: Text(
+            Aether.autoOrder(
+              _connectMs,
+              _order,
+            ).take(3).map((p) => p.name).join(' > '),
+            overflow: TextOverflow.ellipsis,
+          ),
+          enabled: !busy,
+          onTap: _showAutoOrder,
+        ),
+        ListTile(
+          key: const Key('resetOrderConnect'),
+          leading: const Icon(Icons.restart_alt_rounded),
+          title: const Text('Reset order and connect'),
+          subtitle: const Text('Forget learned speeds, then connect with Auto'),
+          enabled: !busy,
+          onTap: () {
+            Navigator.of(context).popUntil((route) => route.isFirst);
+            _resetOrderAndConnect();
+          },
+        ),
+        const SizedBox(height: 16),
+        const Text('Server search'),
+        const SizedBox(height: 8),
+        SegmentedButton<String>(
+          segments: const [
+            ButtonSegment(
+              value: 'turbo',
+              label: Text('Fast'),
+              tooltip: 'First server that answers',
+            ),
+            ButtonSegment(
+              value: 'balanced',
+              label: Text('Balanced'),
+              tooltip: 'Tries a few servers, keeps the fastest',
+            ),
+          ],
+          selected: {_scan},
+          onSelectionChanged: busy
+              ? null
+              : (v) {
+                  setState(() => _scan = v.first);
+                  _saveSettings();
+                },
+        ),
+        const SizedBox(height: 16),
+        // Typed URLs are saved once valid; the menu offers well-known ones.
+        TextField(
+          controller: _testUrlText,
+          enabled: !busy,
+          keyboardType: TextInputType.url,
+          decoration: InputDecoration(
+            labelText: 'Delay test URL',
+            helperText: 'Used when Real delay test is on',
+            errorText: Aether.testUrlError(_testUrlText.text),
+            suffixIcon: PopupMenuButton<String>(
+              tooltip: 'Suggested URLs',
+              icon: const Icon(Icons.arrow_drop_down_rounded),
+              itemBuilder: (_) => [
+                for (final u in Aether.testUrlSuggestions)
+                  PopupMenuItem(value: u, child: Text(u)),
+              ],
+              enabled: !busy,
+              onSelected: (u) {
+                _testUrlText.text = Aether.testUrl = u;
+                _saveSettings();
+                setState(() {});
+              },
+            ),
+          ),
+          onChanged: (v) {
+            if (Aether.testUrlError(v) == null) {
+              Aether.testUrl = v.trim();
+              _saveSettings();
+            }
+            setState(() {});
+          },
+        ),
+        const SizedBox(height: 16),
+        const Text('Mode'),
+        const SizedBox(height: 8),
+        SegmentedButton<bool>(
+          segments: const [
+            ButtonSegment(
+              value: true,
+              label: Text('VPN (all apps)'),
+              tooltip: 'Full-device tunnel: every app goes through aether',
+            ),
+            ButtonSegment(
+              value: false,
+              label: Text('Proxy only'),
+              tooltip: 'No VPN: only apps set to the local proxy use aether',
+            ),
+          ],
+          selected: {_vpn},
+          onSelectionChanged: busy
+              ? null
+              : (v) {
+                  setState(() => _vpn = v.first);
+                  _saveSettings();
+                },
+        ),
+        if (!_vpn) ...[
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Expanded(
+                child: _portField(
+                  'HTTP port',
+                  _httpPortText,
+                  () => Aether.socksPort,
+                  (p) => Aether.httpPort = p,
+                  busy,
+                ),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: _portField(
+                  'SOCKS5 port',
+                  _socksPortText,
+                  () => Aether.httpPort,
+                  (p) => Aether.socksPort = p,
+                  busy,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ],
+      if (section == _Setting.startup) ..._startupTiles(),
+      if (section == _Setting.sharing) ...[
+        const Text('Split tunneling (VPN mode)'),
+        const SizedBox(height: 8),
+        SegmentedButton<String>(
+          segments: const [
+            ButtonSegment(value: 'off', label: Text('All apps')),
+            ButtonSegment(value: 'include', label: Text('Only selected')),
+            ButtonSegment(value: 'exclude', label: Text('Bypass selected')),
+          ],
+          selected: {_splitMode},
+          onSelectionChanged: busy
+              ? null
+              : (v) {
+                  setState(() => _splitMode = v.first);
+                  _saveSettings();
+                },
+        ),
+        ListTile(
+          key: const Key('chooseApps'),
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.apps_rounded),
+          title: const Text('Choose apps'),
+          subtitle: Text('${_splitApps.length} selected'),
+          enabled: !busy && _splitMode != 'off',
+          onTap: _pickApps,
+        ),
+        const Divider(),
+        SwitchListTile(
+          key: const Key('shareLan'),
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.wifi_tethering_rounded),
+          title: const Text('Share proxy on local network'),
+          subtitle: const Text(
+            'No password: anyone on the same Wi-Fi or hotspot can use this proxy.',
+          ),
+          value: Aether.shareLan,
+          onChanged: busy
+              ? null
+              : (v) {
+                  setState(() {
+                    Aether.shareLan = v;
+                    _lanAddresses = Aether.lanAddresses();
+                  });
+                  _saveSettings();
+                },
+        ),
+        if (Aether.shareLan)
+          FutureBuilder<List<String>>(
+            future: _lanAddresses,
+            builder: (_, s) => Text(
+              (s.data ?? const []).isEmpty
+                  ? 'No local network address found.'
+                  : [
+                      for (final ip in s.data!)
+                        'SOCKS5 $ip:${Aether.socksPort}  ·  HTTP $ip:${Aether.httpPort}',
+                    ].join('\n'),
+            ),
+          ),
+      ],
+      if (section == _Setting.advanced) ...[
+        ListTile(
+          leading: const Icon(Icons.tune_rounded),
+          title: const Text('Core settings'),
+          enabled: !busy,
+          onTap: _showCoreSettings,
+        ),
+        ListTile(
+          leading: const Icon(Icons.keyboard_outlined),
+          title: const Text('Core input'),
+          subtitle: const Text('Send a sign-in code the core asks for'),
+          enabled: busy,
+          onTap: _sendCoreInput,
+        ),
+        ListTile(
+          leading: const Icon(Icons.info_outline_rounded),
+          title: const Text('Proxy info'),
+          onTap: () {
+            _showProxyInfo();
+            _openActivity();
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.system_update_outlined),
+          title: const Text('Check for updates'),
+          onTap: () => _checkUpdates(interactive: true),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.receipt_long_outlined),
+          title: const Text('Show activity log'),
+          subtitle: const Text(
+            'Show the shortcut in Settings. Diagnostics still keep recent entries.',
+          ),
+          value: _showActivity,
+          onChanged: (value) {
+            setState(() => _showActivity = value);
+            _saveSettings();
+          },
+        ),
+      ],
+      if (section == _Setting.data) ...[
+        ListTile(
+          key: const Key('clearCache'),
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.cleaning_services_outlined),
+          title: const Text('Clear cache'),
+          subtitle: const Text(
+            'Forget saved gateways and the Tor/Psiphon caches. Accounts stay.',
+          ),
+          enabled: !busy,
+          onTap: _clearCache,
+        ),
+        ListTile(
+          key: const Key('resetIdentity'),
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(Icons.key_off_outlined, color: _ink(red)),
+          title: const Text('Reset WARP identity'),
+          subtitle: const Text(
+            'Delete the WARP accounts; a new one is registered on the next connect.',
+          ),
+          enabled: !busy,
+          onTap: _resetIdentity,
+        ),
+      ],
+      if (section == _Setting.diagnostics) ...[
+        Text(
+          'Reports stay on this device unless you copy them. Credentials and common tokens are redacted, and only recent activity is retained.',
+          style: TextStyle(color: _ink(Palette.secondaryText)),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              key: const Key('copyDiagnostics'),
+              onPressed: _copyDiagnosticReport,
+              icon: const Icon(Icons.copy_rounded),
+              label: const Text('Copy report'),
+            ),
+            OutlinedButton.icon(
+              key: const Key('saveDiagnostics'),
+              onPressed: _saveDiagnosticReport,
+              icon: const Icon(Icons.save_alt_rounded),
+              label: const Text('Save locally'),
+            ),
+          ],
+        ),
+      ],
+    ];
+  }
+}
+
+enum _Setting {
+  servers('Server preferences', Icons.dns_outlined),
+  connection('Connection', Icons.route_outlined),
+  startup('Startup & background', Icons.bolt_outlined),
+  sharing('Apps & sharing', Icons.apps_rounded),
+  advanced('Advanced', Icons.tune_rounded),
+  data('Data', Icons.storage_outlined),
+  diagnostics('Diagnostics', Icons.fact_check_outlined);
+
+  const _Setting(this.title, this.icon);
+  final String title;
+  final IconData icon;
 }
 
 // Rebuilds with t running 0..1 again and again; holds still at 0 when the system asks for reduced motion.

@@ -31,6 +31,20 @@ static class Checks
         }
     }
 
+    sealed class StaticHandler(string body, bool fail = false) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+            Task.FromResult(fail ? new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable) :
+                new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(body) });
+    }
+
+    sealed class FeedHandler(Func<int, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        public int Count;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+            send(Interlocked.Increment(ref Count));
+    }
+
     [STAThread]
     static void Main()
     {
@@ -119,6 +133,90 @@ static class Checks
         Check(countryOptions.PsiphonRegion == "DE" && countryOptions.IsConfigured, "Country normalized and configured");
         Check(Psiphon.Countries.Select(c => c.Code).Distinct().Count() == Psiphon.Countries.Length
             && Psiphon.Countries.Single(c => c.Code == "DE").Label == "Germany (DE)", "Unique country codes and clean labels");
+        Check(SniFeed.Validate("a.example\r\n\r\nb.example\n").SequenceEqual(["a.example", "b.example"])
+            && SniFeed.Validate("").Length == 0, "SNI feed accepts domains and an intentional empty list");
+        var cachePath = Path.Combine(Path.GetTempPath(), "aether-sni-" + Guid.NewGuid() + ".txt");
+        try
+        {
+            File.WriteAllText(cachePath, "cached.example\n");
+            using var failedHttp = new HttpClient(new StaticHandler("", fail: true));
+            File.SetLastWriteTimeUtc(cachePath, DateTime.UtcNow.AddHours(-7));
+            var delayed = new FeedHandler(async _ => { await Task.Delay(150); return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("new.example\n") }; });
+            using (var concurrentHttp = new HttpClient(delayed))
+            {
+                var concurrent = new SniFeed(_ => { }, concurrentHttp, cachePath);
+                var one = concurrent.CheckAsync();
+                var two = concurrent.CheckAsync();
+                Task.WhenAll(one, two).GetAwaiter().GetResult();
+                Check(delayed.Count == 1 && concurrent.Names.SequenceEqual(["new.example"]), "Concurrent feed checks coalesce under throttle");
+            }
+            var redirectHandler = new FeedHandler(_ => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.Redirect)));
+            using (var redirectHttp = new HttpClient(redirectHandler))
+            {
+                File.SetLastWriteTimeUtc(cachePath, DateTime.UtcNow.AddHours(-7));
+                var redirected = new SniFeed(_ => { }, redirectHttp, cachePath);
+                redirected.CheckAsync().GetAwaiter().GetResult();
+                Check(redirectHandler.Count == 1 && redirected.Names.SequenceEqual(["new.example"]) && redirected.Pending,
+                    "Feed rejects redirects and retains last-good data");
+            }
+            var releaseDirect = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var retryHandler = new FeedHandler(n => n == 1 ? releaseDirect.Task : Task.FromResult(
+                new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("retry.example\n") }));
+            using (var retryHttp = new HttpClient(retryHandler))
+            {
+                var retryFeed = new SniFeed(_ => { }, retryHttp, cachePath);
+                var direct = retryFeed.CheckAsync();
+                var connected = retryFeed.CheckAsync(connected: true);
+                Check(retryHandler.Count == 1 && !connected.IsCompleted, "Connected retry waits for the in-flight direct check");
+                releaseDirect.SetResult(new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable));
+                Task.WhenAll(direct, connected).GetAwaiter().GetResult();
+                Check(retryHandler.Count == 2 && retryFeed.Names.SequenceEqual(["retry.example"]), "Connected retry replaces failed direct feed");
+                new SniFeed(_ => { }, retryHttp, cachePath).CheckAsync().GetAwaiter().GetResult();
+                Check(retryHandler.Count == 2, "Fresh cache throttles requests across restart");
+            }
+            File.WriteAllText(cachePath, "cached.example\n");
+            var feed = new SniFeed(_ => { }, failedHttp, cachePath);
+            Check(feed.Names.SequenceEqual(["cached.example"]), "SNI feed loads validated cached list");
+            File.SetLastWriteTimeUtc(cachePath, DateTime.UtcNow.AddHours(-7));
+            feed = new SniFeed(_ => { }, failedHttp, cachePath);
+            feed.CheckAsync().GetAwaiter().GetResult();
+            Check(feed.Names.SequenceEqual(["cached.example"]) && feed.Pending, "SNI feed keeps cached list after fetch failure");
+            File.WriteAllText(cachePath, "bad_domain.example\n");
+            var invalidCache = new SniFeed(_ => { }, failedHttp, cachePath);
+            Check(invalidCache.Names.SequenceEqual(CoreOptions.MasqueSniSuggestions), "Invalid cache falls back to bundled suggestions");
+            using var emptyHttp = new HttpClient(new StaticHandler(""));
+            var cleared = new SniFeed(_ => { }, emptyHttp, cachePath);
+            cleared.CheckAsync().GetAwaiter().GetResult();
+            Check(cleared.Names.Count == 0 && !cleared.Pending, "A successful empty feed intentionally clears suggestions");
+            var p = Aether.Presets.First(Aether.UsesMasque);
+            Check(Aether.SniAttempts(p, new(), "removed.example", new(), cleared.PublishedNames).SequenceEqual([null]),
+                "An empty feed removes old last-good and does not restore bundled suggestions");
+            Check(Aether.SniAttempts(p, new CoreOptions { MasqueSni = "personal.example" }, "personal.example", new(), cleared.PublishedNames)[0] == "personal.example",
+                "Explicit personal SNI remains available after removal from feed");
+            Check(Aether.SniAttempts(p, new(), "removed.example", new() { "fresh.example" }, ["fresh.example"])[0] == "fresh.example",
+                "Exhausted rotation restarts with current feed, not bundled names");
+            Check(new SniFeed(_ => { }, failedHttp, cachePath).Names.Count == 0, "Empty cache survives restart");
+        }
+        finally { File.Delete(cachePath); File.Delete(cachePath + ".tmp"); }
+        foreach (var invalidFeed in new[] { "https://bad.example", "bad_name.example", "bad.example extra", " bad.example", "a.example, b.example" })
+        {
+            bool rejected = false;
+            try { SniFeed.Validate(invalidFeed); } catch (FormatException) { rejected = true; }
+            Check(rejected, "SNI feed rejects invalid input: " + invalidFeed);
+        }
+        Check(CoreOptions.NormalizeMasqueSni("a.example،b.example؛a.example") == "a.example,b.example", "Persian punctuation separates pasted SNI domains");
+        Check(CoreOptions.NormalizeMasqueSni(" ChatGPT.com, https://www.chatgpt.com/path ;chatgpt.com. ") == "chatgpt.com,www.chatgpt.com"
+            && CoreOptions.NormalizeMasqueSni(null) == "" && CoreOptions.NormalizeMasqueSni(" , ") == "",
+            "MASQUE SNI normalized, deduplicated and optional");
+        foreach (var invalid in new[] { "localhost", "-bad.com", "bad-.com", "bad_name.com", "https://", "a..com", "1.2" })
+        {
+            bool rejected = false;
+            try { CoreOptions.NormalizeMasqueSni(invalid); } catch (FormatException) { rejected = true; }
+            Check(rejected, "Reject invalid MASQUE SNI " + invalid);
+        }
+        var sniOptions = CoreOptions.Parse("[\"--stats\"]", "{\"AETHER_MASQUE_SNI\":\"\"}", 450, "DE", " ChatGPT.com ");
+        Check(sniOptions.MasqueSni == "chatgpt.com" && sniOptions.PsiphonRegion == "DE" && sniOptions.IsConfigured
+            && sniOptions.AutoMasqueSni, "MASQUE SNI normalized and configured with auto rotation on by default");
         foreach (var invalid in new[] { "ZZ", "DE,US", "--help", "D", "🇩🇪" })
         {
             bool rejected = false;
@@ -128,14 +226,23 @@ static class Checks
         var countryPath = Path.Combine(Path.GetTempPath(), "aether-country-" + Guid.NewGuid() + ".json");
         try
         {
-            countryOptions.Save(countryPath);
+            sniOptions.Save(countryPath);
             var loaded = CoreOptions.Load(countryPath);
+            Check(loaded.MasqueSni == "chatgpt.com" && loaded.PsiphonRegion == "DE" && loaded.Arguments.SequenceEqual(sniOptions.Arguments)
+                && loaded.EnvironmentVariables["AETHER_MASQUE_SNI"] == "" && loaded.StartupSeconds == 450 && loaded.AutoMasqueSni,
+                "MASQUE SNI persistence preserves expert settings");
+            CoreOptions.Parse("[]", "{}", 300, null, "chatgpt.com", false).Save(countryPath);
+            Check(!CoreOptions.Load(countryPath).AutoMasqueSni && CoreOptions.Load(countryPath).MasqueSni == "chatgpt.com",
+                "Auto random SNI can be turned off and saved");
+            File.WriteAllText(countryPath, "{\"Arguments\":[],\"EnvironmentVariables\":{},\"StartupSeconds\":300}");
+            Check(CoreOptions.Load(countryPath).MasqueSni == "" && CoreOptions.Load(countryPath).PsiphonRegion == ""
+                && CoreOptions.Load(countryPath).AutoMasqueSni, "Legacy settings default to Automatic, empty SNI and auto rotation");
+            countryOptions.Save(countryPath);
+            loaded = CoreOptions.Load(countryPath);
             Check(loaded.PsiphonRegion == "DE" && loaded.Arguments.SequenceEqual(options.Arguments)
                 && loaded.EnvironmentVariables["AETHER_SCAN"] == "balanced" && loaded.StartupSeconds == 600, "Country persistence preserves expert settings");
-            File.WriteAllText(countryPath, "{\"Arguments\":[],\"EnvironmentVariables\":{},\"StartupSeconds\":300}");
-            Check(CoreOptions.Load(countryPath).PsiphonRegion == "", "Legacy settings default to Automatic");
             new CoreOptions().Save(countryPath);
-            Check(CoreOptions.Load(countryPath).PsiphonRegion == "", "Automatic persistence");
+            Check(CoreOptions.Load(countryPath).PsiphonRegion == "" && CoreOptions.Load(countryPath).MasqueSni == "", "Automatic persistence");
         }
         finally { File.Delete(countryPath); File.Delete(countryPath + ".tmp"); }
         Check(Aether.ParseExit("[+] masque-in-masque exit: 104.28.214.161, IR via FRA, 448ms to cloudflare, warp on")
@@ -164,6 +271,66 @@ static class Checks
         var envRegion = CoreOptions.Parse("[]", "{\"AETHER_PSIPHON_REGION\":\"US\"}", 300, "DE");
         var envInfo = Aether.CreateStartInfo(new Preset("test", "--psiphon-only"), envRegion);
         Check(!envInfo.ArgumentList.Contains("--psiphon-region") && envInfo.Environment["AETHER_PSIPHON_REGION"] == "US", "Expert region environment takes precedence");
+        var masqueOptions = CoreOptions.Parse("[]", "{}", 300, null, "chatgpt.com");
+        foreach (var preset in Aether.Presets)
+        {
+            var args = Aether.CreateStartInfo(preset, masqueOptions).ArgumentList.ToList();
+            bool usesMasque = preset.Args.Split(' ').Any(a => a is "--masque" or "--mim" or "--masque-in-masque" or "--gool");
+            Check(args.Contains("--masque-sni") == usesMasque, preset.Name + " MASQUE SNI scope");
+            if (usesMasque) Check(args[args.IndexOf("--masque-sni") + 1] == "chatgpt.com", preset.Name + " MASQUE SNI value");
+            Check(!Aether.CreateStartInfo(preset, new()).ArgumentList.Contains("--masque-sni"), preset.Name + " automatic adds no SNI flag");
+        }
+        foreach (var json in new[] { "[\"--masque-sni\",\"github.com\"]", "[\"--masque-sni=github.com\"]" })
+        {
+            var expert = CoreOptions.Parse(json, "{}", 300, null, "chatgpt.com");
+            var args = Aether.CreateStartInfo(new Preset("test", "--masque"), expert).ArgumentList;
+            Check(expert.HasMasqueSniOverride && !args.Contains("chatgpt.com") && expert.Arguments.All(args.Contains), "Expert SNI flag preserved without conflict");
+        }
+        var envSni = CoreOptions.Parse("[]", "{\"AETHER_MASQUE_SNI\":\"github.com\"}", 300, null, "chatgpt.com");
+        var envSniInfo = Aether.CreateStartInfo(new Preset("test", "--masque"), envSni);
+        Check(!envSniInfo.ArgumentList.Contains("--masque-sni") && envSniInfo.Environment["AETHER_MASQUE_SNI"] == "github.com", "Expert SNI environment takes precedence");
+        var manualSni = CoreOptions.Parse("[]", "{}", 300, null, "chatgpt.com");
+        var overrideArgs = Aether.CreateStartInfo(new Preset("test", "--masque"), manualSni, masqueSniOverride: "github.com").ArgumentList;
+        Check(overrideArgs.Contains("github.com") && !overrideArgs.Contains("chatgpt.com"), "Auto-selected SNI override reaches the core");
+        Check(!Aether.CreateStartInfo(new Preset("test", "--masque"), manualSni, masqueSniOverride: "").ArgumentList.Contains("--masque-sni"),
+            "Empty SNI override lets the core decide");
+        var candidates = Aether.SniCandidates("chatgpt.com", "github.com, chess.com", ["chess.com"], new Random(7));
+        Check(candidates.Take(2).SequenceEqual(["chatgpt.com", "github.com"])
+            && !candidates.Contains("chess.com") && candidates.Distinct().Count() == candidates.Count
+            && candidates.Count == CoreOptions.MasqueSniSuggestions.Length - 1
+            && CoreOptions.MasqueSniSuggestions.Where(n => n != "chess.com").All(candidates.Contains),
+            "Auto SNI candidates: last good, custom names, shuffled suggestions");
+        foreach (var preset in Aether.Presets)
+        {
+            var names = Aether.SniAttempts(preset, masqueOptions, "last.example");
+            if (Aether.UsesMasque(preset))
+                Check(names[0] == "last.example" && names[1] == "chatgpt.com" && names.Count == 5
+                    && names.Distinct().Count() == names.Count,
+                    preset.Name + " gets at most five SNI attempts");
+            else Check(names.SequenceEqual([null]), preset.Name + " no rotation");
+            Check(Aether.SniAttempts(preset, envSni, "last.example").SequenceEqual([null])
+                && Aether.SniAttempts(preset, new CoreOptions { AutoMasqueSni = false, MasqueSni = "chatgpt.com" }, "last.example").SequenceEqual([null]),
+                preset.Name + " manual and expert settings disable SNI rotation");
+        }
+        var rotationPreset = Aether.Presets.First(Aether.UsesMasque);
+        var manySnis = new CoreOptions { MasqueSni = "one.example,two.example,three.example,four.example,five.example,six.example,seven.example" };
+        var triedSnis = new HashSet<string>();
+        var pool = Aether.SniCandidates("last.example", manySnis.MasqueSni).ToHashSet();
+        var firstBatch = Aether.SniAttempts(rotationPreset, manySnis, "last.example", triedSnis);
+        Check(firstBatch.SequenceEqual(["last.example", "one.example", "two.example", "three.example", "four.example"]), "First batch respects SNI priority");
+        while (triedSnis.Count < pool.Count)
+        {
+            var batch = Aether.SniAttempts(rotationPreset, manySnis, "last.example", triedSnis);
+            Check(batch.Count is > 0 and <= 5 && batch.All(n => n is not null && !triedSnis.Contains(n)), "SNI batches do not repeat before exhaustion");
+            foreach (var name in batch) triedSnis.Add(name!);
+        }
+        Check(Aether.SniAttempts(rotationPreset, manySnis, "last.example", triedSnis)[0] == "last.example", "SNI rotation restarts after exhaustion");
+        Check(Aether.MasqueTunnelValidated("[h2] tunnel validated (end-to-end data confirmed); exposing socks5")
+            && Aether.MasqueTunnelValidated("[+] masque tunnel validated (end-to-end data confirmed); exposing socks5")
+            && !Aether.MasqueTunnelValidated("[+] [?8] wireguard tunnel validated (end-to-end data confirmed)")
+            && !Aether.MasqueTunnelValidated("[h2] data-plane validation timed out; edge accepts control but drops traffic")
+            && !Aether.MasqueTunnelValidated("[h2] connect-ip request sent to edge"),
+            "MASQUE readiness requires a validated end-to-end tunnel");
         foreach (var value in new[] { "[\"--bind=0.0.0.0:80\"]", "[\"--tor\"]", "[null]", "[1]", "{}" })
         {
             bool rejected = false;
@@ -218,14 +385,14 @@ static class Checks
             && !Aether.IsSlowRoute(Aether.Presets[0]), "Psiphon and Tor routes get the patient monitor");
         {
             int Index(string name) => Array.FindIndex(Aether.Presets, p => p.Name == name);
-            Check(Enumerable.Range(0, 20).All(_ => Aether.AutoOrder(new Dictionary<int, int>())[0].Name == "MASQUE HTTP/2 → Psiphon"),
-                "Preferred Psiphon routes are first in the fresh default Auto order");
+            var preferred = new[] { "MASQUE HTTP/2 → Psiphon", "MASQUE-in-MASQUE → Psiphon", "WARP-in-WARP → Psiphon", "WireGuard → Psiphon", "MASQUE HTTP/2" };
+            Check(Enumerable.Range(0, 20).All(_ => Aether.AutoOrder(new Dictionary<int, int>()).Select(p => p.Name).Take(5).SequenceEqual(preferred)),
+                "Psiphon routes lead the fresh default Auto order and MASQUE HTTP/2 follows");
             Check(Aether.AutoOrder(new Dictionary<int, int> { [Index("WireGuard")] = -1 })[0].Name != "WireGuard",
                 "Failed WireGuard does not keep default priority");
             var past = new Dictionary<int, int> { [Index("WireGuard")] = 9000, [Index("MASQUE")] = 3000, [Index("MASQUE-in-MASQUE")] = -1 };
-            var preferred = new[] { "MASQUE HTTP/2 → Psiphon", "MASQUE-in-MASQUE → Psiphon", "WARP-in-WARP → Psiphon" };
             var order = Aether.AutoOrder(past).Select(p => p.Name).ToList();
-            Check(order.Take(3).SequenceEqual(preferred)
+            Check(order.Take(5).SequenceEqual(preferred)
                 && order.IndexOf("MASQUE") < order.IndexOf("WireGuard")
                 && Aether.AutoOrder(new Dictionary<int, int> { [Index("WireGuard")] = -1 }).Last().Name == "WireGuard"
                 && order.Count == Aether.AutoPresets.Length, "Preferred routes first, then fastest, failed non-preferred last");
@@ -276,10 +443,28 @@ static class Checks
             listener.Start();
             try
             {
+                Check(Aether.BusyCorePort(new Preset("test", "--masque")) == Aether.SocksPort,
+                    "Occupied core port is detected before starting the rotation");
                 using var proc = System.Diagnostics.Process.GetCurrentProcess();
                 using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                 var result = Aether.WaitConnectedAsync(proc, 1, stop.Token, realDelayTest: false).GetAwaiter().GetResult();
                 Check(result.Connected && result.DelayMs is null, "Disabled real delay test only requires the local proxy");
+                using var validationStop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var unvalidated = Aether.WaitConnectedAsync(proc, 30, validationStop.Token, realDelayTest: false,
+                    isReady: () => true, validationTimeoutMs: 100, validated: () => false).GetAwaiter().GetResult();
+                Check(!unvalidated.Connected && !validationStop.IsCancellationRequested,
+                    "An open proxy and ready marker cannot bypass MASQUE validation");
+                var validated = Aether.WaitConnectedAsync(proc, 30, validationStop.Token, realDelayTest: false,
+                    isReady: () => true, validationTimeoutMs: 100, validated: () => true).GetAwaiter().GetResult();
+                Check(validated.Connected, "A validated tunnel with an open, ready proxy connects");
+                var noInternet = Aether.WaitConnectedAsync(proc, 30, validationStop.Token, realDelayTest: false,
+                    isReady: () => true, validationTimeoutMs: 100, validated: () => true,
+                    firstPingFailed: _ => Task.FromResult(true)).GetAwaiter().GetResult();
+                Check(!noInternet.Connected, "MASQUE first connectivity probe failure rejects the SNI");
+                var goodInternet = Aether.WaitConnectedAsync(proc, 30, validationStop.Token, realDelayTest: false,
+                    isReady: () => true, validationTimeoutMs: 100, validated: () => true,
+                    firstPingFailed: _ => Task.FromResult(false)).GetAwaiter().GetResult();
+                Check(goodInternet.Connected, "A passing initial connectivity probe accepts the SNI");
             }
             finally { listener.Stop(); }
         }
@@ -353,6 +538,14 @@ static class Checks
             "A connection without internet counts as one failure, not a success");
         Check(Aether.SortByStats([1, 2, 3, 0], new Dictionary<int, ProtocolStat> { [0] = new(5, 1, 9000), [1] = new(0, 3), [3] = new(1, 0, 4000) })
             .SequenceEqual([3, 0, 2, 1]), "Worked protocols lead, untried keep order, only-failed go last");
+        {
+            int h2 = Array.FindIndex(Aether.Presets, p => p.Name == "MASQUE HTTP/2");
+            int wiw = Array.FindIndex(Aether.Presets, p => p.Name == "WARP-in-WARP → Psiphon");
+            Check(Aether.SortByStats([h2, wiw], new Dictionary<int, ProtocolStat> { [wiw] = new(3, 0, 9000) })[0] == wiw
+                && Aether.SortByStats([h2, wiw], new Dictionary<int, ProtocolStat> { [h2] = new(1, 0, 3000) })[0] == wiw
+                && Aether.SortByStats([h2, wiw], new Dictionary<int, ProtocolStat> { [h2] = new(1, 0, 3000), [wiw] = new(0, 2) })[0] == h2,
+                "Preferred Psiphon routes lead unless cooling down after failure");
+        }
         ApplicationConfiguration.Initialize();
         // Larger text stands in for 125-200% display scaling: the left panel must grow with it, never slide under the log.
         static IEnumerable<Control> All(Control c) => c.Controls.Cast<Control>().SelectMany(x => All(x).Prepend(x));
@@ -451,6 +644,10 @@ static class Checks
             "Connecting colors start, step and wrap around smoothly");
         Check(Aether.ValidTestUrl("https://www.cloudflare.com/cdn-cgi/trace") is null && Aether.ValidTestUrl("ftp://x") is not null
             && Aether.ValidTestUrl("gstatic.com") is not null, "Delay test URL must be absolute http(s)");
+        Check(Aether.HealthCheckUrls("https://www.cloudflare.com/cdn-cgi/trace").Select(u => new Uri(u).Host)
+            .SequenceEqual(["www.cloudflare.com", "www.google.com", "www.msftconnecttest.com"])
+            && Aether.HealthCheckUrls("https://www.google.com/generate_204").Count() == 2,
+            "Health check tries the selected URL then independent hosts without duplicates");
         Check(!Aether.DefaultRealDelayTest && !Aether.ParseRealDelayTest(null) && !Aether.ParseRealDelayTest(0)
             && !Aether.ParseRealDelayTest("1") && Aether.ParseRealDelayTest(1), "Real delay test is disabled by default");
         {
@@ -475,6 +672,14 @@ static class Checks
         {
             var selector = All(countryForm).OfType<ComboBox>().Single(c => c.AccessibleName == "Psiphon server country");
             Check(selector.DropDownStyle == ComboBoxStyle.DropDownList && ((Psiphon.Country)selector.SelectedItem!).Code == "DE", "Country selector restores saved choice");
+        }
+        using (var sniForm = new CoreSettingsForm(sniOptions))
+        {
+            var selector = All(sniForm).OfType<ComboBox>().Single(c => c.AccessibleName == "MASQUE server name (SNI)");
+            var autoSni = All(sniForm).OfType<CheckBox>().Single(c => c.Text.StartsWith("Auto random SNI"));
+            Check(selector.DropDownStyle == ComboBoxStyle.DropDown && selector.Text == "chatgpt.com"
+                && selector.Items.Count >= CoreOptions.MasqueSniSuggestions.Length && autoSni.Checked,
+                "MASQUE SNI selector restores saved choice and auto rotation");
         }
         using var settings = new CoreSettingsForm(new());
         var delayUrl = All(settings).OfType<ComboBox>().Single(c => c.AccessibleName == "Delay test URL");

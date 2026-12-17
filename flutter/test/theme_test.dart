@@ -47,6 +47,11 @@ void main() {
     expect(brightness(), Brightness.dark);
     await openSettings();
     final theme = find.widgetWithText(SwitchListTile, 'Theme');
+    await tester.scrollUntilVisible(
+      theme,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(
       find.descendant(of: theme, matching: find.text('Dark')),
       findsOneWidget,
@@ -82,6 +87,7 @@ void main() {
     await launch();
     expect(brightness(), Brightness.light);
     await openSettings();
+    await tester.scrollUntilVisible(theme, 200, scrollable: find.byType(Scrollable).first);
     await tester.tap(theme);
     await tester.pumpAndSettle();
     expect(brightness(), Brightness.dark);
