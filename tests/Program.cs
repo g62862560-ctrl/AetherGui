@@ -588,6 +588,10 @@ static class Checks
             // After showing then hiding the log, every control fits while connecting, with no scrolling.
             using var main = new Form1();
             var toggle = All(main).OfType<CheckBox>().First(c => c.Text == "Show latest activity");
+            Check(All(main).OfType<Button>().Any(b => b.Text == "Copy log"), "Activity log has a copy button");
+            Check(Diagnostics.Redact("token=abc123 Authorization: Bearer xyz https://u:hunter2@h/?key=k9 SNI chatgpt.com")
+                is var r && !r.Contains("abc123") && !r.Contains("xyz") && !r.Contains("hunter2") && !r.Contains("k9") && r.Contains("chatgpt.com"),
+                "Copied activity log hides passwords and tokens but keeps the rest");
             toggle.Checked = true; main.PerformLayout();
             toggle.Checked = false;
             All(main).OfType<ProgressBar>().First().Visible = true;

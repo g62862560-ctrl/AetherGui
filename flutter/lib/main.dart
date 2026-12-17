@@ -297,7 +297,10 @@ class _HomePageState extends State<HomePage> {
     if (_sniRefresh != null) {
       if (!connected) return;
       await _sniRefresh;
-      if (!mounted || _sniRefresh != null || !_attemptConnected || _ct == null) {
+      if (!mounted ||
+          _sniRefresh != null ||
+          !_attemptConnected ||
+          _ct == null) {
         return;
       }
     }
@@ -753,6 +756,8 @@ class _HomePageState extends State<HomePage> {
               _trySeconds, // the user's limit, for a picked protocol too
               attempt,
               sni: sni,
+              // Only the last name of a pass may count a failure: one protocol pass is one try in the history.
+              countFailure: i == names.length - 1,
             );
             await attempt.delay(1000);
             if (_attemptOffline) {
@@ -818,6 +823,7 @@ class _HomePageState extends State<HomePage> {
     int startupSeconds,
     Cancel ct, {
     String? sni,
+    bool countFailure = true,
   }) async {
     ct.check();
     _exitInfo = null;
@@ -969,10 +975,11 @@ class _HomePageState extends State<HomePage> {
       _attemptConnected = true;
       unawaited(_refreshSniFeed(connected: true));
       stat.recordOk(tookMs);
-    } else {
+      _rankAfterTry(presetIndex, tookMs);
+    } else if (countFailure) {
       stat.recordFail();
+      _rankAfterTry(presetIndex, -1);
     }
-    _rankAfterTry(presetIndex, connected ? tookMs : -1);
     if (!connected) {
       _attemptOffline = !await Aether.networkAvailable();
       ct.check();

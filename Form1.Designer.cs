@@ -66,6 +66,7 @@ partial class Form1
     private Label lblScan = null!;
     private ComboBox cboScan = null!;
     private RichTextBox txtMiniLog = null!;
+    private Button btnCopyLog = null!;
     private ToolStripMenuItem chkStartup = null!;
     private CheckBox chkSysProxy = null!;
     private CheckBox chkTun = null!;
@@ -315,7 +316,7 @@ partial class Form1
             Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.Fixed3D, BackColor = Palette.LogBackground,
             Font = Font, ScrollBars = RichTextBoxScrollBars.Vertical, MinimumSize = new Size(0, 40),
             DetectUrls = false, // RichEdit's fixed link color is unreadable on a dark background.
-            TabStop = false, AccessibleName = "Latest activity", Visible = false // hidden until Show latest activity is ticked
+            AccessibleName = "Latest activity", Visible = false // hidden until Show latest activity is ticked
         };
 
         var controlScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty }; // scrollbar only when needed
@@ -328,6 +329,11 @@ partial class Form1
         txtMiniLog.Height = 100;
         txtMiniLog.Dock = DockStyle.Top;
         shell.Controls.Add(txtMiniLog);
+        btnCopyLog = ClassicButton("Copy log");
+        btnCopyLog.AccessibleDescription = "Copy the activity log with passwords and tokens removed";
+        btnCopyLog.Visible = false;
+        btnCopyLog.Anchor = AnchorStyles.Right;
+        shell.Controls.Add(btnCopyLog);
         controlScroll.Controls.Add(shell);
 
         Text = "Aether — Private network client";

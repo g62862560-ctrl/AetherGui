@@ -89,6 +89,19 @@ public partial class Form1 : Form
         cboScan.SelectedIndexChanged += (_, _) => SaveSetting("Scan", cboScan.SelectedIndex);
         numTrySeconds.ValueChanged += (_, _) => SaveSetting("TrySeconds", (int)numTrySeconds.Value);
         chkStartup.CheckedChanged += (_, _) => SaveSetting("AutoConnect", chkStartup.Checked);
+        btnCopyLog.Click += (_, _) =>
+        {
+            if (txtMiniLog.TextLength == 0) return;
+            try
+            {
+                Clipboard.SetText(Diagnostics.Redact(txtMiniLog.Text));
+                btnCopyLog.Text = "Copied";
+            }
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                Log("Could not copy activity log: Windows clipboard is busy. Try again.");
+            }
+        };
         if (chkShowLog.Checked) ShowLog(true); // starts hidden
         chkShowLog.CheckedChanged += (_, _) =>
         {
@@ -203,8 +216,10 @@ public partial class Form1 : Form
     // The log fills the empty space under the controls; showing it does not resize the window.
     private void ShowLog(bool show)
     {
-        int delta = txtMiniLog.Height + txtMiniLog.Margin.Vertical;
+        int delta = txtMiniLog.Height + txtMiniLog.Margin.Vertical + btnCopyLog.Height + btnCopyLog.Margin.Vertical;
         txtMiniLog.Visible = show;
+        btnCopyLog.Visible = show;
+        if (!show) btnCopyLog.Text = "Copy log";
         if (WindowState != FormWindowState.Normal) return;
         var area = Screen.FromControl(this).WorkingArea;
         Height = Math.Min(Height + (show ? delta : -delta), area.Height);
@@ -385,7 +400,8 @@ public partial class Form1 : Form
             ct.ThrowIfCancellationRequested();
             if (names[i] is { } sni)
                 Log($"{p.Name}: trying SNI {sni} ({i + 1}/{names.Count}).", Palette.Connecting);
-            var result = await ConnectAttemptAsync(p, scan, startupSeconds, ct, names[i]);
+            // Only the last name of a pass may count a failure: one protocol pass is one try in the history.
+            var result = await ConnectAttemptAsync(p, scan, startupSeconds, ct, names[i], countFailure: i == names.Count - 1);
             ct.ThrowIfCancellationRequested();
             if (result == AttemptResult.Done) return;
             if (result == AttemptResult.Offline) { i--; continue; } // the same name once the network returns
@@ -400,7 +416,7 @@ public partial class Form1 : Form
 
     private enum AttemptResult { Done, Failed, Offline }
 
-    private async Task<AttemptResult> ConnectAttemptAsync(Preset p, string scan, int startupSeconds, CancellationToken ct, string? activeSni)
+    private async Task<AttemptResult> ConnectAttemptAsync(Preset p, string scan, int startupSeconds, CancellationToken ct, string? activeSni, bool countFailure = true)
     {
         ct.ThrowIfCancellationRequested();
         Log($"Trying {p.Name}...");
@@ -441,7 +457,8 @@ public partial class Form1 : Form
             activeSni is null ? null : token => FirstPingFailedAsync(token, requireInternet: true));
         var index = presetIndex;
         var stat = _stats.GetValueOrDefault(index) ?? new ProtocolStat(); // before this try
-        RecordTry(index, stat.After(connected, took.ElapsedMilliseconds), connected ? (int)took.ElapsedMilliseconds : -1);
+        if (connected || countFailure)
+            RecordTry(index, stat.After(connected, took.ElapsedMilliseconds), connected ? (int)took.ElapsedMilliseconds : -1);
         if (!connected)
         {
             if (Aether.NetworkSignature().Length == 0)
@@ -861,6 +878,7 @@ public partial class Form1 : Form
         }
         if (Aether.ParseExit(msg) is { } exit) ShowExit(exit);
         color ??= LogColor(msg);
+        btnCopyLog.Text = "Copy log";
         txtMiniLog.SelectionStart = txtMiniLog.TextLength;
         txtMiniLog.SelectionColor = AppearanceColor(color.Value);
         txtMiniLog.AppendText($"{DateTime.Now:HH:mm} {msg}{Environment.NewLine}");
