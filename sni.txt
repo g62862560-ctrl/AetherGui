@@ -8,13 +8,11 @@ chess.com
 cloudflareinsights.com
 grok.com
 app.hubspot.com
-masterwow.ir
 ilovepdf.com
 tgju.org
 hcaptcha.com
 github.com
 sciencedirect.com
-sourceforge.net
 speedtest.net
 npmjs.com
 speedtest.org
