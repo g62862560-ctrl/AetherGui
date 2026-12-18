@@ -5,14 +5,12 @@ ws.chatgpt.com
 android.chat.openai.com
 tcr9i.chat.openai.com
 chess.com
-cloudflareinsights.com
 grok.com
 app.hubspot.com
 ilovepdf.com
 tgju.org
 hcaptcha.com
 github.com
-sciencedirect.com
 speedtest.net
 npmjs.com
 speedtest.org
