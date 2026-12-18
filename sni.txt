@@ -10,9 +10,11 @@ www.mozilla.org
 www.wikipedia.org
 www.canva.com
 www.udemy.com
+npmjs.com
 www.figma.com
 www.dropbox.com
 www.atlassian.com
+tcr9i.chat.openai.com
 www.gitlab.com
 www.docker.com
 pypi.org
