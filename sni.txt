@@ -6,12 +6,8 @@ android.chat.openai.com
 tcr9i.chat.openai.com
 chess.com
 grok.com
-app.hubspot.com
-ilovepdf.com
-tgju.org
 hcaptcha.com
 github.com
 speedtest.net
 npmjs.com
 speedtest.org
-yahoo.com
