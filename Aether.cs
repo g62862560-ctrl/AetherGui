@@ -41,7 +41,6 @@ record ExitInfo(string Ip, string CountryCode, string? Colo, int? LatencyMs, boo
 static class Aether
 {
     public const string DefaultTestUrl = "http://www.gstatic.com/generate_204";
-    public const int SniValidateMs = 12000;
     // Independent providers make a tunnel check less dependent on one network's SNI or endpoint.
     public static readonly string[] HealthCheckFallbackUrls =
     [
@@ -174,15 +173,31 @@ static class Aether
         new("WireGuard-in-MASQUE HTTP/2", "--gool --h2" + Warp),
     };
 
-    // Psiphon routes stay first; MASQUE over HTTP/2 with Psiphon leads the default Auto order.
+    // Iranian sites skip the tunnel: banks and payment gateways refuse foreign addresses. Not in TUN mode,
+    // where only Cloudflare's ranges bypass the TUN and a direct connection would loop back into it.
+    public const string IranDirectRoutes = "regexp:\\.ir$,digikala.com,aparat.com,filimo.com,torob.com,snapp.taxi,eitaa.com,bale.ai";
+    public static bool DirectIran { get; set; }
+
+    // The default Auto order, chosen by the user. Only the first PinnedPresets (the Psiphon routes) stay
+    // on top after tries; the rest move by their stats.
     private static readonly string[] PreferredAutoPresets =
     [
         "MASQUE HTTP/2 → Psiphon",
         "MASQUE-in-MASQUE → Psiphon",
-        "WARP-in-WARP → Psiphon",
         "WireGuard → Psiphon",
+        "WARP-in-WARP → Psiphon",
+        "WireGuard-in-MASQUE (gool)",
+        "WireGuard",
         "MASQUE HTTP/2",
+        "MASQUE HTTP/2 + fragmentation",
+        "MASQUE-in-MASQUE HTTP/2",
+        "WireGuard-in-MASQUE HTTP/2",
+        "MASQUE",
+        "MASQUE-in-MASQUE",
+        "WARP-in-WARP (gool)",
     ];
+
+    private const int PinnedPresets = 4;
 
     private static int PreferredPriority(string name)
     {
@@ -276,12 +291,12 @@ static class Aether
                     long.Parse(m.Groups[4].Value), long.Parse(m.Groups[5].Value));
             });
 
-    // Direct MASQUE HTTP/2 and the preferred Psiphon fallbacks lead unless only-failed; then worked first
+    // The pinned Psiphon routes lead unless only-failed; then worked first
     // (best success rate, then fastest), untried next, only-failed last; ties keep their order (OrderBy is stable).
     public static int[] SortByStats(IEnumerable<int> order, IReadOnlyDictionary<int, ProtocolStat> stats)
     {
         int Group(int i) => stats.GetValueOrDefault(i) is not { Tries: > 0 } s ? 1 : s.Ok > 0 ? 0 : 2;
-        int Priority(int i) => PreferredPriority(Presets[i].Name) is var p && p < PreferredAutoPresets.Length ? p : PreferredAutoPresets.Length;
+        int Priority(int i) => Math.Min(PreferredPriority(Presets[i].Name), PinnedPresets);
         return [.. order.OrderBy(i => Group(i) == 2 ? 1 : 0)
             .ThenBy(Priority)
             .ThenBy(Group)
@@ -557,6 +572,9 @@ static class Aether
         if (usesMasque && sni.Length != 0 && !options.HasMasqueSniOverride)
             args.AddRange(["--masque-sni", sni]);
         args.AddRange(options.Arguments);
+        if (DirectIran && !options.Arguments.Any(a => a.StartsWith("--route", StringComparison.Ordinal))
+            && !options.EnvironmentVariables.Keys.Any(k => k.StartsWith("AETHER_ROUTE", StringComparison.OrdinalIgnoreCase)))
+            args.AddRange(["--route-direct", IranDirectRoutes]);
         args.AddRange(["--bind", $"127.0.0.1:{(tor || psiphon ? InnerPort : SocksPort)}"]);
         if (tor) args.AddRange(["--tor-bind", $"127.0.0.1:{SocksPort}"]);
         if (psiphon) args.AddRange(["--psiphon-bind", $"127.0.0.1:{SocksPort}"]);

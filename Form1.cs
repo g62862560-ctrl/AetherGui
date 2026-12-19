@@ -59,6 +59,7 @@ public partial class Form1 : Form
             else chkTun.AccessibleDescription = "Needs administrator: Aether asks for elevation and reconnects when you turn this on.";
             chkPsiphon.Checked = key?.GetValue("RunPsiphon") is not 0; // on unless turned off, as before this option
             chkShareLan.Checked = key?.GetValue("ShareLan") is 1;
+            chkDirectIran.Checked = key?.GetValue("DirectIran") is 1;
             chkShowLog.Checked = key?.GetValue("ShowActivity") is not 0; // on unless turned off
             savedProtocol = key?.GetValue("Protocol") is int i && i >= 0 && i <= Aether.Presets.Length ? i : 0;
             _stats = Aether.ParseStats(key?.GetValue("Stats") as string);
@@ -69,10 +70,10 @@ public partial class Form1 : Form
             _connectMs = Aether.ParseConnectMs(key?.GetValue("ConnectMs") as string);
             try { _lastMasqueSni = CoreOptions.NormalizeMasqueSni(key?.GetValue("LastMasqueSni") as string); }
             catch (FormatException) { _lastMasqueSni = ""; }
-            if (key?.GetValue("OrderVersion") is not 5)
+            if (key?.GetValue("OrderVersion") is not 6)
             {
                 Aether.SavedOrder = []; // apply the new preferred order once
-                SaveSetting("OrderVersion", 5);
+                SaveSetting("OrderVersion", 6);
             }
         }
         var autoOrder = Aether.AutoOrder(_connectMs, Aether.SavedOrder).Select(p => Array.IndexOf(Aether.Presets, p)).ToArray();
@@ -110,6 +111,11 @@ public partial class Form1 : Form
             ShowLog(chkShowLog.Checked);
         };
         InitializeAppearance();
+        chkDirectIran.CheckedChanged += (_, _) =>
+        {
+            SaveSetting("DirectIran", chkDirectIran.Checked);
+            if (_connection.IsRunning) Log("Iranian sites direct: applies from the next connection.");
+        };
         chkSysProxy.CheckedChanged += (_, _) =>
         {
             SaveSetting("SetSystemProxy", chkSysProxy.Checked);
@@ -246,6 +252,8 @@ public partial class Form1 : Form
         var chosen = _protocolIndexes[cboProtocol.SelectedIndex];
         var scan = ScanModes[cboScan.SelectedIndex];
         var startupSeconds = _coreOptions.IsConfigured ? _coreOptions.StartupSeconds : (int)numTrySeconds.Value;
+        Aether.DirectIran = chkDirectIran.Checked && !chkTun.Checked;
+        if (chkDirectIran.Checked && chkTun.Checked) Log("Iranian sites direct is off in TUN mode: those connections would loop back into the tunnel.");
         try
         {
             StartWatchdog();
@@ -455,7 +463,8 @@ public partial class Form1 : Form
         var took = Stopwatch.StartNew();
         var realDelayTest = Aether.RealDelayTest;
         var (connected, ms) = await Aether.WaitConnectedAsync(proc, startupSeconds, ct, realDelayTest, () => coreReady,
-            activeSni is null ? null : Aether.SniValidateMs, () => masqueValidated,
+            // The whole try time: one run scans every listed name, which can take longer than one name did.
+            activeSni is null ? null : startupSeconds * 1000, () => masqueValidated,
             activeSni is null ? null : token => FirstPingFailedAsync(token, requireInternet: true));
         var index = presetIndex;
         var stat = _stats.GetValueOrDefault(index) ?? new ProtocolStat(); // before this try

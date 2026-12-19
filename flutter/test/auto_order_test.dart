@@ -35,48 +35,62 @@ void main() {
     await expectLater(attempt.delay(1000), throwsA(isA<Cancelled>()));
   });
 
-  test(
-    'Psiphon routes lead the fresh Auto order and MASQUE HTTP/2 follows',
-    () {
-      const preferred = [
-        'MASQUE HTTP/2 → Psiphon',
-        'MASQUE-in-MASQUE → Psiphon',
-        'WARP-in-WARP → Psiphon',
-        'WireGuard → Psiphon',
-        'MASQUE HTTP/2',
-      ];
-      for (var run = 0; run < 20; run++) {
-        expect(Aether.autoOrder({}).take(5).map((p) => p.name), preferred);
-      }
-      final failed = {index('MASQUE HTTP/2 → Psiphon'): -1};
-      expect(Aether.autoOrder(failed).take(5).map((p) => p.name), preferred);
-    },
-  );
+  test('the fresh Auto order is the chosen order', () {
+    const preferred = [
+      'MASQUE HTTP/2 → Psiphon',
+      'MASQUE-in-MASQUE → Psiphon',
+      'WireGuard → Psiphon',
+      'WARP-in-WARP → Psiphon',
+      'WireGuard-in-MASQUE (gool)',
+      'WireGuard',
+      'MASQUE HTTP/2',
+      'MASQUE HTTP/2 + fragmentation',
+      'MASQUE-in-MASQUE HTTP/2',
+      'WireGuard-in-MASQUE HTTP/2',
+      'MASQUE',
+      'MASQUE-in-MASQUE',
+      'WARP-in-WARP (gool)',
+    ];
+    for (var run = 0; run < 20; run++) {
+      expect(
+        Aether.autoOrder({}).take(preferred.length).map((p) => p.name),
+        preferred,
+      );
+    }
+    final failed = {index('MASQUE HTTP/2 → Psiphon'): -1};
+    expect(
+      Aether.autoOrder(failed).take(preferred.length).map((p) => p.name),
+      preferred,
+    );
+  });
 
-  test(
-    'preferred routes come first, then fastest; failed non-preferred last',
-    () {
-      final past = {
-        index('WireGuard'): 9000,
-        index('MASQUE'): 3000,
-        index('MASQUE-in-MASQUE'): -1,
-      };
-      const preferred = [
-        'MASQUE HTTP/2 → Psiphon',
-        'MASQUE-in-MASQUE → Psiphon',
-        'WARP-in-WARP → Psiphon',
-        'WireGuard → Psiphon',
-        'MASQUE HTTP/2',
-      ];
-      for (var run = 0; run < 20; run++) {
-        final order = Aether.autoOrder(past).map((p) => p.name).toList();
-        expect(order.take(5), preferred);
-        expect(order.indexOf('MASQUE'), lessThan(order.indexOf('WireGuard')));
-        expect(order.length, Aether.presets.where((p) => !p.manualOnly).length);
-      }
-      expect(Aether.autoOrder({index('WireGuard'): -1}).last.name, 'WireGuard');
-    },
-  );
+  test('past connect times do not change the fresh default order', () {
+    final past = {
+      index('WireGuard'): 9000,
+      index('MASQUE'): 3000,
+      index('MASQUE-in-MASQUE'): -1,
+    };
+    const preferred = [
+      'MASQUE HTTP/2 → Psiphon',
+      'MASQUE-in-MASQUE → Psiphon',
+      'WireGuard → Psiphon',
+      'WARP-in-WARP → Psiphon',
+      'WireGuard-in-MASQUE (gool)',
+      'WireGuard',
+      'MASQUE HTTP/2',
+      'MASQUE HTTP/2 + fragmentation',
+      'MASQUE-in-MASQUE HTTP/2',
+      'WireGuard-in-MASQUE HTTP/2',
+      'MASQUE',
+      'MASQUE-in-MASQUE',
+      'WARP-in-WARP (gool)',
+    ];
+    for (var run = 0; run < 20; run++) {
+      final order = Aether.autoOrder(past).map((p) => p.name).toList();
+      expect(order.take(preferred.length), preferred);
+      expect(order.length, Aether.presets.where((p) => !p.manualOnly).length);
+    }
+  });
 
   test('a saved order is used as is; junk dropped', () {
     final saved = Aether.parseOrder(
@@ -169,13 +183,18 @@ void statsTests() {
 
   test('health checks include independent hosts after the selected URL', () {
     expect(
-      Aether.healthCheckUrls('https://www.cloudflare.com/cdn-cgi/trace').map((u) => Uri.parse(u).host).toList(),
+      Aether.healthCheckUrls(
+        'https://www.cloudflare.com/cdn-cgi/trace',
+      ).map((u) => Uri.parse(u).host).toList(),
       ['www.cloudflare.com', 'www.google.com', 'www.msftconnecttest.com'],
     );
-    expect(Aether.healthCheckUrls('https://www.google.com/generate_204').length, 2);
+    expect(
+      Aether.healthCheckUrls('https://www.google.com/generate_204').length,
+      2,
+    );
   });
 
-  test('preferred Psiphon routes lead stats unless cooling down', () {
+  test('pinned Psiphon routes lead stats unless cooling down', () {
     final h2 = Aether.presets.indexWhere((p) => p.name == 'MASQUE HTTP/2');
     final wiw = Aether.presets.indexWhere(
       (p) => p.name == 'WARP-in-WARP → Psiphon',

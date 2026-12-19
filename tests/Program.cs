@@ -385,17 +385,15 @@ static class Checks
             && !Aether.IsSlowRoute(Aether.Presets[0]), "Psiphon and Tor routes get the patient monitor");
         {
             int Index(string name) => Array.FindIndex(Aether.Presets, p => p.Name == name);
-            var preferred = new[] { "MASQUE HTTP/2 → Psiphon", "MASQUE-in-MASQUE → Psiphon", "WARP-in-WARP → Psiphon", "WireGuard → Psiphon", "MASQUE HTTP/2" };
-            Check(Enumerable.Range(0, 20).All(_ => Aether.AutoOrder(new Dictionary<int, int>()).Select(p => p.Name).Take(5).SequenceEqual(preferred)),
-                "Psiphon routes lead the fresh default Auto order and MASQUE HTTP/2 follows");
+            var preferred = new[] { "MASQUE HTTP/2 → Psiphon", "MASQUE-in-MASQUE → Psiphon", "WireGuard → Psiphon", "WARP-in-WARP → Psiphon", "WireGuard-in-MASQUE (gool)", "WireGuard", "MASQUE HTTP/2", "MASQUE HTTP/2 + fragmentation", "MASQUE-in-MASQUE HTTP/2", "WireGuard-in-MASQUE HTTP/2", "MASQUE", "MASQUE-in-MASQUE", "WARP-in-WARP (gool)" };
+            Check(Enumerable.Range(0, 20).All(_ => Aether.AutoOrder(new Dictionary<int, int>()).Select(p => p.Name).Take(preferred.Length).SequenceEqual(preferred)),
+                "The fresh default Auto order is the chosen order");
             Check(Aether.AutoOrder(new Dictionary<int, int> { [Index("WireGuard")] = -1 })[0].Name != "WireGuard",
                 "Failed WireGuard does not keep default priority");
             var past = new Dictionary<int, int> { [Index("WireGuard")] = 9000, [Index("MASQUE")] = 3000, [Index("MASQUE-in-MASQUE")] = -1 };
             var order = Aether.AutoOrder(past).Select(p => p.Name).ToList();
-            Check(order.Take(5).SequenceEqual(preferred)
-                && order.IndexOf("MASQUE") < order.IndexOf("WireGuard")
-                && Aether.AutoOrder(new Dictionary<int, int> { [Index("WireGuard")] = -1 }).Last().Name == "WireGuard"
-                && order.Count == Aether.AutoPresets.Length, "Preferred routes first, then fastest, failed non-preferred last");
+            Check(order.Take(preferred.Length).SequenceEqual(preferred)
+                && order.Count == Aether.AutoPresets.Length, "Past connect times do not change the fresh default order");
             var manual = Aether.ParseOrder($"{Index("Tor alone")},x,{Index("MASQUE")},{Index("Tor alone")},999,-1");
             Check(Aether.AutoOrder(past, manual).Select(p => p.Name).SequenceEqual(["Tor alone", "MASQUE"]), "Manual Auto order used as is, junk dropped");
             Check(Aether.AutoOrder(past, []).Count == Aether.AutoPresets.Length, "Empty manual order falls back to ranking");
@@ -544,7 +542,7 @@ static class Checks
             Check(Aether.SortByStats([h2, wiw], new Dictionary<int, ProtocolStat> { [wiw] = new(3, 0, 9000) })[0] == wiw
                 && Aether.SortByStats([h2, wiw], new Dictionary<int, ProtocolStat> { [h2] = new(1, 0, 3000) })[0] == wiw
                 && Aether.SortByStats([h2, wiw], new Dictionary<int, ProtocolStat> { [h2] = new(1, 0, 3000), [wiw] = new(0, 2) })[0] == h2,
-                "Preferred Psiphon routes lead unless cooling down after failure");
+                "Pinned Psiphon routes lead unless cooling down after failure");
         }
         ApplicationConfiguration.Initialize();
         // Larger text stands in for 125-200% display scaling: the left panel must grow with it, never slide under the log.
@@ -592,6 +590,16 @@ static class Checks
             Check(Diagnostics.Redact("token=abc123 Authorization: Bearer xyz https://u:hunter2@h/?key=k9 SNI chatgpt.com")
                 is var r && !r.Contains("abc123") && !r.Contains("xyz") && !r.Contains("hunter2") && !r.Contains("k9") && r.Contains("chatgpt.com"),
                 "Copied activity log hides passwords and tokens but keeps the rest");
+            {
+                var masque = Aether.Presets[0];
+                Check(!Aether.CreateStartInfo(masque, new()).ArgumentList.Contains("--route-direct"), "Iranian sites direct is off by default");
+                Aether.DirectIran = true;
+                var direct = Aether.CreateStartInfo(masque, new()).ArgumentList.ToList();
+                var expert = Aether.CreateStartInfo(masque, CoreOptions.Parse("[\"--routes\",\"r.txt\"]", "{}", 300)).ArgumentList;
+                Aether.DirectIran = false;
+                Check(direct[direct.IndexOf("--route-direct") + 1] == Aether.IranDirectRoutes && expert.Count(a => a == "--route-direct") == 0,
+                    "Iranian sites direct reaches the core unless an expert routing setting is given");
+            }
             Check(Aether.DefaultTrySecs == 60 && Aether.MigrateTrySecs(30) == 60 && Aether.MigrateTrySecs(45) == 45,
                 "Try time defaults to 60s; a saved old default of 30s moves to 60s, other values stay");
             Check(Aether.SwitchedSni("[2026-12-19T13:30:46Z WARN  aether::modes::masque] [-] the scan reached gateways only with the server name github.com; switching to it") == "github.com"

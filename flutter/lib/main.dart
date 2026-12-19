@@ -216,6 +216,7 @@ class _HomePageState extends State<HomePage> {
         ).firstMatch(s)?.group(1)?.split(',').where((a) => a.isNotEmpty),
       };
       Aether.shareLan = s.contains('ShareLan=1');
+      Aether.directIran = s.contains('DirectIran=1');
       final http = RegExp(r'HttpPort=(\d+)').firstMatch(s)?.group(1) ?? '';
       final socks = RegExp(r'SocksPort=(\d+)').firstMatch(s)?.group(1) ?? '';
       if (Aether.portError(http, int.tryParse(socks) ?? 0) == null &&
@@ -229,10 +230,10 @@ class _HomePageState extends State<HomePage> {
         RegExp(r'ConnectMs=(.*)').firstMatch(s)?.group(1),
       );
       _stats = Aether.parseStats(RegExp(r'Stats=(.*)').firstMatch(s)?.group(1));
-      _order = s.contains('OrderVersion=5')
+      _order = s.contains('OrderVersion=6')
           ? Aether.parseOrder(RegExp(r'AutoOrder=(.*)').firstMatch(s)?.group(1))
           : [];
-      _menuOrder = s.contains('OrderVersion=5')
+      _menuOrder = s.contains('OrderVersion=6')
           ? Aether.parseOrder(RegExp(r'MenuOrder=(.*)').firstMatch(s)?.group(1))
           : [];
       final lastSni = RegExp(r'LastMasqueSni=(.*)').firstMatch(s)?.group(1);
@@ -651,10 +652,11 @@ class _HomePageState extends State<HomePage> {
     'MenuOrder=${_menuOrder.join(',')}\n'
     'Stats=${Aether.formatStats(_stats)}\n'
     'LastMasqueSni=$_lastMasqueSni\n'
-    'OrderVersion=5\n'
+    'OrderVersion=6\n'
     'TrySeconds=$_trySeconds\n'
     'SplitMode=$_splitMode\nSplitApps=${_splitApps.join(',')}\n'
-    'ShareLan=${Aether.shareLan ? 1 : 0}\n',
+    'ShareLan=${Aether.shareLan ? 1 : 0}\n'
+    'DirectIran=${Aether.directIran ? 1 : 0}\n',
   );
 
   List<int> _autoIndexes([List<int>? saved]) => [
@@ -962,14 +964,18 @@ class _HomePageState extends State<HomePage> {
           ? ConnectionPhase.testingConnectivity
           : ConnectionPhase.waitingForProxy,
     );
+    final trySecs = _coreOptions.isConfigured
+        ? _coreOptions.startupSeconds
+        : startupSeconds;
     var (connected, ms) = await Aether.waitConnected(
       proc,
-      _coreOptions.isConfigured ? _coreOptions.startupSeconds : startupSeconds,
+      trySecs,
       ct,
       _step,
       realDelayTest,
       () => coreReady,
-      sni == null || sni.isEmpty ? null : Aether.sniValidateSecs,
+      // The whole try time: one run scans every listed name, which can take longer than one name did.
+      sni == null || sni.isEmpty ? null : trySecs,
       () => masqueValidated,
       sni == null || sni.isEmpty
           ? null
@@ -2927,6 +2933,22 @@ class _HomePageState extends State<HomePage> {
           subtitle: Text('${_splitApps.length} selected'),
           enabled: !busy && _splitMode != 'off',
           onTap: _pickApps,
+        ),
+        SwitchListTile(
+          key: const Key('directIran'),
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.account_balance_rounded),
+          title: const Text('Iranian sites direct'),
+          subtitle: const Text(
+            '.ir sites, banks and Iranian apps skip the tunnel. Applies from the next connection.',
+          ),
+          value: Aether.directIran,
+          onChanged: busy
+              ? null
+              : (v) {
+                  setState(() => Aether.directIran = v);
+                  _saveSettings();
+                },
         ),
         const Divider(),
         SwitchListTile(

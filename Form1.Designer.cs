@@ -68,7 +68,7 @@ partial class Form1
     private RichTextBox txtMiniLog = null!;
     private Button btnCopyLog = null!;
     private ToolStripMenuItem chkStartup = null!;
-    private CheckBox chkSysProxy = null!;
+    private CheckBox chkSysProxy = null!, chkDirectIran = null!;
     private CheckBox chkTun = null!;
     private CheckBox chkShowLog = null!;
     private CheckBox chkTheme = null!;
@@ -294,6 +294,17 @@ partial class Form1
         chkTun = new ToggleSwitch("TUN mode") { AccessibleName = "Full-device TUN mode" };
         chkSysProxy.Margin = new Padding(0, 0, 0, 8);
         network.Controls.Add(chkSysProxy);
+        chkDirectIran = new ToggleSwitch("Iranian sites direct")
+        {
+            AccessibleDescription = ".ir sites, banks and common Iranian services skip the tunnel; not in TUN mode",
+            Margin = Padding.Empty
+        };
+        network.Controls.Add(chkDirectIran);
+        network.Controls.Add(new Label
+        {
+            Text = ".ir, banks and Iranian apps skip the tunnel · Not in TUN mode", AutoSize = true,
+            Font = new Font("Segoe UI", 8.25F), Margin = new Padding(0, 0, 0, 8), Tag = Palette.MutedText
+        });
         network.Controls.Add(chkTun);
         network.Controls.Add(new Label
         {

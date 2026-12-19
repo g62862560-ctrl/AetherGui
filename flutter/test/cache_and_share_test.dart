@@ -49,4 +49,26 @@ void main() {
     expect(args.where((a) => a.startsWith('0.0.0.0')), hasLength(2));
     expect(args.join(' '), contains('--psiphon-dir /data/app/psiphon-2'));
   });
+
+  test('Iranian sites direct reaches the core', () {
+    Aether.dir = '/data/app';
+    Aether.psiphon = '/lib/libpsiphon.so';
+    addTearDown(() => Aether.directIran = false);
+    final masque = Aether.presets.first;
+    expect(
+      Aether.launchArguments(masque, const CoreOptions()),
+      isNot(contains('--route-direct')),
+    );
+    Aether.directIran = true;
+    final args = Aether.launchArguments(masque, const CoreOptions());
+    expect(args[args.indexOf('--route-direct') + 1], Aether.iranDirectRoutes);
+    // An expert routing setting wins.
+    expect(
+      Aether.launchArguments(
+        masque,
+        const CoreOptions(arguments: ['--routes', 'r.txt']),
+      ).where((a) => a == '--route-direct'),
+      isEmpty,
+    );
+  });
 }

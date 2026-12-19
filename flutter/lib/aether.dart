@@ -221,7 +221,6 @@ class Aether {
   static int migrateTrySecs(int saved) => saved == 30 ? defaultTrySecs : saved;
   static const fastSecs =
       30; // default Auto attempt budget; slow Psiphon routes can also be included
-  static const sniValidateSecs = 12;
 
   // The protocol menu aether itself offers. Tor/Psiphon bootstrap slowly (tor tries 75s plainly, then bridges;
   // psiphon waits up to 180s), so they get longer startup budgets. Four Psiphon routes are in Auto by request.
@@ -516,13 +515,25 @@ class Aether {
 
   // "v1.2.0" or "1.2.0+3" -> [1, 2, 0]; null if it is not a version.
   // Psiphon routes stay first; MASQUE over HTTP/2 with Psiphon leads the default Auto order.
+  // The default Auto order, chosen by the user. Only the first _pinnedPresets (the Psiphon routes) stay
+  // on top after tries; the rest move by their stats.
   static const _preferredAutoPresets = [
     'MASQUE HTTP/2 → Psiphon',
     'MASQUE-in-MASQUE → Psiphon',
-    'WARP-in-WARP → Psiphon',
     'WireGuard → Psiphon',
+    'WARP-in-WARP → Psiphon',
+    'WireGuard-in-MASQUE (gool)',
+    'WireGuard',
     'MASQUE HTTP/2',
+    'MASQUE HTTP/2 + fragmentation',
+    'MASQUE-in-MASQUE HTTP/2',
+    'WireGuard-in-MASQUE HTTP/2',
+    'MASQUE',
+    'MASQUE-in-MASQUE',
+    'WARP-in-WARP (gool)',
   ];
+
+  static const _pinnedPresets = 4;
 
   static int _preferredPriority(String name) {
     final i = _preferredAutoPresets.indexOf(name);
@@ -646,8 +657,8 @@ class Aether {
       // Psiphon-first Auto routes lead unless cooling down.
       final aPri = _preferredPriority(presets[a].name);
       final bPri = _preferredPriority(presets[b].name);
-      final aPref = aPri < _preferredAutoPresets.length;
-      final bPref = bPri < _preferredAutoPresets.length;
+      final aPref = aPri < _pinnedPresets;
+      final bPref = bPri < _pinnedPresets;
       if (aPref != bPref) return aPref ? -1 : 1;
       if (aPref && aPri != bPri) return aPri.compareTo(bPri);
       final byScore = score(b).compareTo(score(a));
@@ -948,6 +959,14 @@ class Aether {
         sni,
       ],
       ...options.arguments,
+      if (directIran &&
+          !options.arguments.any((a) => a.startsWith('--route')) &&
+          !options.environment.keys.any(
+            (k) => k.toUpperCase().startsWith('AETHER_ROUTE'),
+          )) ...[
+        '--route-direct',
+        iranDirectRoutes,
+      ],
       if (p.args.contains('--tor')) ...['--tor-pt', lyrebird],
       if (p.args.contains('--psiphon')) ...['--psiphon-bin', psiphon],
       // After a datastore failure Psiphon gets a fresh folder; the broken one may still be locked.
@@ -973,6 +992,12 @@ class Aether {
 
   // Hotspot/LAN sharing: the user-facing proxies listen on every interface. They have no password.
   static var shareLan = false;
+
+  // Iranian sites skip the tunnel: banks and payment gateways refuse foreign addresses.
+  // The core runs outside the VPN (the app is excluded), so its direct connections do not loop back.
+  static var directIran = false;
+  static const iranDirectRoutes =
+      r'regexp:\.ir$,digikala.com,aparat.com,filimo.com,torob.com,snapp.taxi,eitaa.com,bale.ai';
   static String get listenHost => shareLan ? '0.0.0.0' : '127.0.0.1';
 
   // This phone's addresses other devices can reach (Wi-Fi, hotspot); the VPN's own 198.18.x is left out.

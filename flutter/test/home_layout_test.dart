@@ -228,10 +228,12 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final wireGuard = Aether.presets.indexWhere((p) => p.name == 'WireGuard');
+    // Near the top of the sheet: lazy lists build only what is on screen.
+    const name = 'MASQUE HTTP/2 + fragmentation';
+    final picked = Aether.presets.indexWhere((p) => p.name == name);
     await tester.tap(find.byKey(const Key('connectionProtocol')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('WireGuard').last);
+    await tester.tap(find.text(name).last);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
@@ -239,13 +241,13 @@ void main() {
     expect(
       find.descendant(
         of: find.byKey(const Key('connectionProtocol')),
-        matching: find.text('WireGuard'),
+        matching: find.text(name),
       ),
       findsOneWidget,
     );
     expect(
       File('${dir.path}/settings.txt').readAsStringSync(),
-      contains('Preset=$wireGuard'),
+      contains('Preset=$picked'),
     );
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
