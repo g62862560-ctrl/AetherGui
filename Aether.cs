@@ -268,6 +268,12 @@ static class Aether
         return rest.ToArray();
     }
 
+    // The value to store after a try: the time of a success, or minus the number of failures in a row.
+    public static int NextConnectMs(int previous, int ms) => ms >= 0 ? ms : Math.Min(previous, 0) - 1;
+
+    // One failure can be chance, so the remembered gateways get a second try before a full scan.
+    public static bool NeedsFreshScan(int connectMs) => connectMs <= -2;
+
     // Saved as "0:4200,8:-1"; unknown or malformed entries are dropped.
     public static Dictionary<int, int> ParseConnectMs(string? text) =>
         (text ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)

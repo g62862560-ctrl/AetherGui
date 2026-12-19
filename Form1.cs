@@ -24,7 +24,7 @@ public partial class Form1 : Form
     private CoreOptions _coreOptions = new();
     private int[] _protocolIndexes = [-1, .. Aether.MenuPresetIndexes];
     private static readonly string[] ScanModes = ["turbo", "balanced"]; // saved as an index into this
-    private Dictionary<int, int> _connectMs = []; // last connection time by preset; -1 means failed
+    private Dictionary<int, int> _connectMs = []; // last connection time by preset; negative = failures in a row
     private Dictionary<int, ProtocolStat> _stats = []; // history shown in Core settings > Auto order
     private string _lastMasqueSni = "";
     private bool _newNetwork; // gateways and server names that worked on the old network may be blocked on this one
@@ -447,9 +447,9 @@ public partial class Form1 : Form
         bool coreReady = readyMarker is null, dropped = false;
         var masqueValidated = false;
         var workingSni = activeSni?.Split(',')[0]; // the core leads with the first name
-        // Remembered gateways just failed or dropped here: scan for a new one instead of retrying them.
+        // Remembered gateways failed twice in a row or dropped here: scan for a new one instead of retrying them.
         var presetIndex = Array.IndexOf(Aether.Presets, p);
-        var freshScan = _newNetwork || _droppedPreset == presetIndex || _connectMs.GetValueOrDefault(presetIndex) < 0;
+        var freshScan = _newNetwork || _droppedPreset == presetIndex || Aether.NeedsFreshScan(_connectMs.GetValueOrDefault(presetIndex));
         var proc = _process = Aether.Start(p, line =>
         {
             if (!coreReady && line.Contains(readyMarker!)) coreReady = true;
@@ -468,6 +468,7 @@ public partial class Form1 : Form
             activeSni is null ? null : token => FirstPingFailedAsync(token, requireInternet: true));
         var index = presetIndex;
         var stat = _stats.GetValueOrDefault(index) ?? new ProtocolStat(); // before this try
+        var msBefore = _connectMs.GetValueOrDefault(index);
         RecordTry(index, stat.After(connected, took.ElapsedMilliseconds), connected ? (int)took.ElapsedMilliseconds : -1);
         if (!connected)
         {
@@ -533,6 +534,7 @@ public partial class Form1 : Form
                     firstPing = null;
                     if (noInternet)
                     {
+                        _connectMs[index] = msBefore; // keep counting failures in a row
                         RecordTry(index, stat.After(false, 0), -1); // replaces the success recorded above
                         ShowHistory(index);
                         if (_protocolIndexes[cboProtocol.SelectedIndex] < 0) break;
@@ -611,7 +613,7 @@ public partial class Form1 : Form
 
     private void RecordTry(int index, ProtocolStat stat, int connectMs)
     {
-        _connectMs[index] = connectMs;
+        _connectMs[index] = Aether.NextConnectMs(_connectMs.GetValueOrDefault(index), connectMs);
         SaveSetting("ConnectMs", Aether.FormatConnectMs(_connectMs));
         _stats[index] = stat;
         SaveSetting("Stats", Aether.FormatStats(_stats));

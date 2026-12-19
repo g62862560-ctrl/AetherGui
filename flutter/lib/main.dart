@@ -404,7 +404,10 @@ class _HomePageState extends State<HomePage> {
 
   // Both lists follow the history: what worked on top, what only failed at the bottom. ms is -1 after a failure.
   void _rankAfterTry(int presetIndex, int ms) {
-    _connectMs[presetIndex] = ms;
+    _connectMs[presetIndex] = Aether.nextConnectMs(
+      _connectMs[presetIndex] ?? 0,
+      ms,
+    );
     _order = Aether.rerank(_autoIndexes(_order), _connectMs, presetIndex);
     _order = Aether.sortByStats(_order, _stats);
     _menuOrder = Aether.sortByStats(_menuOrder, _stats);
@@ -905,12 +908,12 @@ class _HomePageState extends State<HomePage> {
 
     ct.check();
     _connection.transition(ConnectionPhase.startingCore);
-    // Remembered gateways just failed or dropped here: scan for a new one instead of retrying them.
+    // Remembered gateways failed twice in a row or dropped here: scan for a new one instead of retrying them.
     final presetIndex = Aether.presets.indexOf(p);
     final freshScan =
         _newNetwork ||
         _droppedPreset == presetIndex ||
-        (_connectMs[presetIndex] ?? 0) < 0;
+        Aether.needsFreshScan(_connectMs[presetIndex] ?? 0);
     final proc = _process = await Aether.start(
       p,
       coreLog,
@@ -988,6 +991,7 @@ class _HomePageState extends State<HomePage> {
       Aether.presets.indexOf(p),
       () => ProtocolStat(),
     );
+    final msBefore = _connectMs[presetIndex] ?? 0;
     if (connected) {
       _attemptConnected = true;
       unawaited(_refreshSniFeed(connected: true));
@@ -1077,6 +1081,7 @@ class _HomePageState extends State<HomePage> {
         if (_restartNow) break;
         if (noInternet && !dropped) {
           stat.turnOkIntoFail(tookMs);
+          _connectMs[presetIndex] = msBefore; // keep counting failures in a row
           _rankAfterTry(presetIndex, -1);
           if (_preset < 0) break; // Auto moves on
           // The user picked this protocol: keep it, but say that it carries nothing.

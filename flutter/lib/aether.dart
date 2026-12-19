@@ -548,7 +548,7 @@ class Aether {
       };
 
   // A saved order (kept current by rerank, editable by the user) is used as is. Otherwise the preferred
-  // Psiphon routes come first, then from past connects (preset index -> ms to connect, -1 = failed last time):
+  // Psiphon routes come first, then from past connects (preset index -> ms to connect, negative = failures in a row):
   // fastest first, then never tried (WireGuard first), then failed; other ties shuffled (List.sort is not
   // stable, so ties use the shuffle position).
   static List<Preset> autoOrder(Map<int, int> connectMs, [List<int>? saved]) {
@@ -600,6 +600,13 @@ class Aether {
         if (i != null && i >= 0 && i < presets.length) i,
     },
   ];
+
+  // The value to store after a try: the time of a success, or minus the number of failures in a row.
+  static int nextConnectMs(int previous, int ms) =>
+      ms >= 0 ? ms : min(previous, 0) - 1;
+
+  // One failure can be chance, so the remembered gateways get a second try before a full scan.
+  static bool needsFreshScan(int connectMs) => connectMs <= -2;
 
   // Saved as "0:4200,8:-1"; unknown or malformed entries are dropped.
   static Map<int, int> parseConnectMs(String? s) => {

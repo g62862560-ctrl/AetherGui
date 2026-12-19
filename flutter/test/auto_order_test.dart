@@ -92,6 +92,18 @@ void main() {
     }
   });
 
+  test('a full scan starts after two failures in a row', () {
+    final once = Aether.nextConnectMs(4200, -1);
+    final twice = Aether.nextConnectMs(once, -1);
+    expect(Aether.needsFreshScan(0), isFalse);
+    expect(Aether.needsFreshScan(once), isFalse);
+    expect(Aether.needsFreshScan(twice), isTrue);
+    expect(Aether.parseConnectMs(Aether.formatConnectMs({0: twice})), {
+      0: twice,
+    });
+    expect(Aether.nextConnectMs(twice, 3000), 3000);
+  });
+
   test('a saved order is used as is; junk dropped', () {
     final saved = Aether.parseOrder(
       '${index('Tor alone')},x,${index('MASQUE')},${index('Tor alone')},999,-1',

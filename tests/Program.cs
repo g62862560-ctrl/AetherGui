@@ -403,6 +403,10 @@ static class Checks
             Check(Aether.Rerank(mine, new Dictionary<int, int>(past) { [m] = 2000 }, m).SequenceEqual([m, w, t]), "Faster tested protocol moves up");
             Check(Aether.Rerank(mine, new Dictionary<int, int>(past) { [w] = -1 }, w).SequenceEqual([t, m, w]), "Failed protocol moves to the end");
             Check(Aether.Rerank(mine, past, Index("WireGuard-in-MASQUE (gool)")) == mine, "Untested-in-order protocol changes nothing");
+            int once = Aether.NextConnectMs(4200, -1), twice = Aether.NextConnectMs(once, -1);
+            Check(!Aether.NeedsFreshScan(0) && !Aether.NeedsFreshScan(once) && Aether.NeedsFreshScan(twice)
+                && Aether.ParseConnectMs(Aether.FormatConnectMs(new Dictionary<int, int> { [0] = twice }))[0] == twice
+                && Aether.NextConnectMs(twice, 3000) == 3000, "A full scan starts after two failures in a row; a success resets the count");
             var saved = Aether.ParseConnectMs(Aether.FormatConnectMs(past) + ",999:5,x:1,3");
             Check(saved.Count == 3 && saved[Index("MASQUE")] == 3000 && saved[Index("MASQUE-in-MASQUE")] == -1, "Connect times round-trip, junk dropped");
         }
