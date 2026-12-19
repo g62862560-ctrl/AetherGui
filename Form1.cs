@@ -65,7 +65,7 @@ public partial class Form1 : Form
             savedMenuText = key?.GetValue("MenuOrder") as string;
             cboScan.SelectedIndex = key?.GetValue("Scan") is 1 ? 1 : 0;
             numTrySeconds.Value = key?.GetValue("TrySeconds") is int seconds && seconds >= numTrySeconds.Minimum && seconds <= numTrySeconds.Maximum
-                ? seconds : Aether.FastSecs;
+                ? Aether.MigrateTrySecs(seconds) : Aether.DefaultTrySecs;
             _connectMs = Aether.ParseConnectMs(key?.GetValue("ConnectMs") as string);
             try { _lastMasqueSni = CoreOptions.NormalizeMasqueSni(key?.GetValue("LastMasqueSni") as string); }
             catch (FormatException) { _lastMasqueSni = ""; }

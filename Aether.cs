@@ -138,6 +138,9 @@ static class Aether
     private static readonly string Exe = Path.Combine(Dir, "aether.exe");
 
     private const string Warp = " --turbo -4 --quick-reconnect";
+    // Default try time per protocol: MASQUE-in-MASQUE and Psiphon routes often need more than 30s. Saved 30s (the old default) moves up.
+    public const int DefaultTrySecs = 60;
+    public static int MigrateTrySecs(int saved) => saved == 30 ? DefaultTrySecs : saved;
     public const int FastSecs = 30; // default Auto attempt budget; slow Psiphon routes can also be included
 
     // The protocol menu aether itself offers. Tor/Psiphon bootstrap slowly (tor tries 75s plainly, then bridges;

@@ -439,4 +439,10 @@ void main() {
       isNull,
     );
   });
+
+  test('try time defaults to 60s and moves an old saved 30s up', () {
+    expect(Aether.defaultTrySecs, 60);
+    expect(Aether.migrateTrySecs(30), 60);
+    expect(Aether.migrateTrySecs(45), 45);
+  });
 }

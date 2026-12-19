@@ -112,7 +112,7 @@ class _HomePageState extends State<HomePage> {
   bool _attemptConnected = false;
   bool _attemptOffline = false;
   int _preset = -1; // index into Aether.presets, -1 = Auto (rotate through all)
-  int _trySeconds = Aether.fastSecs;
+  int _trySeconds = Aether.defaultTrySecs;
   String _scan = 'turbo'; // AETHER_SCAN: turbo or balanced
   bool _vpn = true; // full-device VPN (tun); false = only serve the local proxy
   bool _showActivity = true;
@@ -203,7 +203,7 @@ class _HomePageState extends State<HomePage> {
         RegExp(r'TrySeconds=(\d+)').firstMatch(s)?.group(1) ?? '',
       );
       if (seconds != null && seconds >= 5 && seconds <= 3600)
-        _trySeconds = seconds;
+        _trySeconds = Aether.migrateTrySecs(seconds);
       if (s.contains('Scan=balanced')) _scan = 'balanced';
       _vpn = !s.contains('Mode=proxy');
       _showActivity = !s.contains('ShowActivity=0');

@@ -215,6 +215,10 @@ class Aether {
   }
 
   static const _warp = '--turbo -4 --quick-reconnect';
+  // Default try time per protocol: MASQUE-in-MASQUE and Psiphon routes often need more than 30s.
+  static const defaultTrySecs = 60;
+  // Saved 30s (the old default) moves up.
+  static int migrateTrySecs(int saved) => saved == 30 ? defaultTrySecs : saved;
   static const fastSecs =
       30; // default Auto attempt budget; slow Psiphon routes can also be included
   static const sniValidateSecs = 12;

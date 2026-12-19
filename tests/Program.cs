@@ -592,6 +592,8 @@ static class Checks
             Check(Diagnostics.Redact("token=abc123 Authorization: Bearer xyz https://u:hunter2@h/?key=k9 SNI chatgpt.com")
                 is var r && !r.Contains("abc123") && !r.Contains("xyz") && !r.Contains("hunter2") && !r.Contains("k9") && r.Contains("chatgpt.com"),
                 "Copied activity log hides passwords and tokens but keeps the rest");
+            Check(Aether.DefaultTrySecs == 60 && Aether.MigrateTrySecs(30) == 60 && Aether.MigrateTrySecs(45) == 45,
+                "Try time defaults to 60s; a saved old default of 30s moves to 60s, other values stay");
             Check(Aether.SwitchedSni("[2026-12-19T13:30:46Z WARN  aether::modes::masque] [-] the scan reached gateways only with the server name github.com; switching to it") == "github.com"
                 && Aether.SwitchedSni("[-] the scan reached gateways only with the stun opener; switching to it") is null
                 && Aether.SwitchedSni("[+] selected MASQUE gateway 1.2.3.4:443") is null,
