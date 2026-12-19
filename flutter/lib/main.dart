@@ -107,6 +107,8 @@ class _HomePageState extends State<HomePage> {
   Timer? _sniTimer;
   String? _masqueSniError;
   String _lastMasqueSni = '';
+  // Gateways and server names that worked on the old network may be blocked on this one.
+  bool _newNetwork = false;
   bool _attemptConnected = false;
   bool _attemptOffline = false;
   int _preset = -1; // index into Aether.presets, -1 = Auto (rotate through all)
@@ -726,14 +728,16 @@ class _HomePageState extends State<HomePage> {
         }
         final p = untried.removeAt(0);
         final tried = triedSnis[p] ??= <String>{};
-        final names = Aether.sniAttempts(
+        final batch = Aether.sniAttempts(
           p,
           _coreOptions,
           _lastMasqueSni,
           tried,
           _sniSuggestions,
         );
+        // The core tries every name of the list in one scan (the first one most), so one run covers the batch.
         // One null means the core or the user decides.
+        final names = [batch.first == null ? null : batch.join(',')];
         for (var i = 0; i < names.length; i++) {
           final sni = names[i];
           if (!await _stopAttempt(ct: ct)) {
@@ -749,20 +753,20 @@ class _HomePageState extends State<HomePage> {
             if (_nextRequested) attempt.cancel();
             attempt.check();
             if (sni != null) {
-              _step('${p.name}: trying SNI $sni (${i + 1}/${names.length}).');
+              _step(
+                '${p.name}: trying server names ${sni.replaceAll(',', ', ')}.',
+              );
             }
             await _connectAndMonitor(
               p,
               _trySeconds, // the user's limit, for a picked protocol too
               attempt,
               sni: sni,
-              // Only the last name of a pass may count a failure: one protocol pass is one try in the history.
-              countFailure: i == names.length - 1,
             );
             await attempt.delay(1000);
             if (_attemptOffline) {
               _step(
-                '${p.name}: network outage; retrying ${sni == null ? 'this route' : 'SNI $sni'}.',
+                '${p.name}: network outage; retrying ${sni == null ? 'this route' : 'these server names'}.',
                 orange,
               );
               while (!await Aether.networkAvailable()) {
@@ -773,8 +777,10 @@ class _HomePageState extends State<HomePage> {
               continue;
             }
             if (!_attemptConnected && sni != null) {
-              tried.add(sni);
-              _step('${p.name}: SNI $sni failed.', orange);
+              tried.addAll(
+                batch.whereType<String>(),
+              ); // the next pass takes the next names
+              _step('${p.name}: none of these server names worked.', orange);
             }
             final retry = _retryPreset;
             if (retry != null) {
@@ -823,11 +829,13 @@ class _HomePageState extends State<HomePage> {
     int startupSeconds,
     Cancel ct, {
     String? sni,
-    bool countFailure = true,
   }) async {
     ct.check();
     _exitInfo = null;
     var masqueValidated = false;
+    String? workingSni = sni
+        ?.split(',')
+        .first; // the core leads with the first name
     _attemptConnected = false;
     _attemptOffline = false;
     _step('Trying ${p.name}...');
@@ -844,6 +852,7 @@ class _HomePageState extends State<HomePage> {
       if (!masqueValidated && Aether.masqueTunnelValidated(line)) {
         masqueValidated = true;
       }
+      workingSni = Aether.switchedSni(line) ?? workingSni;
       if (_statusColor == seaGreen && Aether.isTunnelDrop(line)) dropped = true;
       final progress = Aether.torBootstrapProgress(line);
       if (!ct.isCancelled &&
@@ -897,7 +906,9 @@ class _HomePageState extends State<HomePage> {
     // Remembered gateways just failed or dropped here: scan for a new one instead of retrying them.
     final presetIndex = Aether.presets.indexOf(p);
     final freshScan =
-        _droppedPreset == presetIndex || (_connectMs[presetIndex] ?? 0) < 0;
+        _newNetwork ||
+        _droppedPreset == presetIndex ||
+        (_connectMs[presetIndex] ?? 0) < 0;
     final proc = _process = await Aether.start(
       p,
       coreLog,
@@ -976,7 +987,7 @@ class _HomePageState extends State<HomePage> {
       unawaited(_refreshSniFeed(connected: true));
       stat.recordOk(tookMs);
       _rankAfterTry(presetIndex, tookMs);
-    } else if (countFailure) {
+    } else {
       stat.recordFail();
       _rankAfterTry(presetIndex, -1);
     }
@@ -1002,6 +1013,7 @@ class _HomePageState extends State<HomePage> {
     }
 
     _droppedPreset = -1;
+    _newNetwork = false;
     _restart = null;
     _lastReason = null;
     _connection.transition(ConnectionPhase.connected);
@@ -1039,10 +1051,10 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     if (_vpn) _startTraffic();
-    if (sni != null) {
-      _step('${p.name}: SNI $sni connected.', seaGreen);
-      if (sni != _lastMasqueSni) {
-        _lastMasqueSni = sni;
+    if (workingSni case final name?) {
+      _step('${p.name}: server name $name connected.', seaGreen);
+      if (name != _lastMasqueSni) {
+        _lastMasqueSni = name;
         _saveSettings();
       }
     }
@@ -1117,7 +1129,13 @@ class _HomePageState extends State<HomePage> {
       _restart = null;
       _retryPreset = p;
       final why = restart == 'network' ? 'network changed' : 'new scan';
-      if (restart == 'network') _lastReason = 'The network changed';
+      if (restart == 'network') {
+        _lastReason = 'The network changed';
+        _newNetwork = true;
+        _lastMasqueSni = '';
+        _saveSettings();
+        _log('New network: saved gateway and server name cleared.');
+      }
       _log('${p.name}: $why; reconnecting with a fresh scan.');
       _addStep('${p.name}: $why; reconnecting.', orange);
       _exitInfo = null;

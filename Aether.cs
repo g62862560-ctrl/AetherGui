@@ -306,10 +306,42 @@ static class Aether
     // WARP identities: *.toml that are not the lastconn cache.
     public static bool IsIdentityFile(string name) => name.EndsWith(".toml") && !name.EndsWith("-lastconn.toml");
 
+    // The core saves identities readable only by their owner, and an elevated (TUN mode) run makes Administrators
+    // the owner, so a normal run can no longer read them ("Access is denied"). Elevated runs keep their own folder;
+    // a normal run that finds unreadable files beside the exe moves to a per-user folder instead.
+    private static readonly bool Elevated = new System.Security.Principal.WindowsPrincipal(
+        System.Security.Principal.WindowsIdentity.GetCurrent()).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+    internal static readonly string UserStateDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AetherGui", "core");
+
+    public static string StateDir => Elevated ? Path.Combine(Dir, "elevated") : StateDirFor(Dir, UserStateDir);
+
+    internal static string StateDirFor(string dir, string fallback) =>
+        HasUnreadableState(dir) ? fallback : dir;
+
+    internal static bool HasUnreadableState(string dir)
+    {
+        try
+        {
+            var files = Directory.EnumerateFiles(dir, "aether*").Where(f => IsIdentityFile(Path.GetFileName(f)) || IsCacheEntry(Path.GetFileName(f)))
+                .Concat(Directory.EnumerateDirectories(dir, "*-psiphon").SelectMany(d => Directory.EnumerateFiles(d, "aether*")));
+            foreach (var path in files)
+            {
+                try { File.OpenRead(path).Dispose(); }
+                catch (UnauthorizedAccessException) { return true; }
+                catch (IOException) { } // in use by a running core
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+        return false;
+    }
+
     public static int DeleteEntries(Func<string, bool> match)
     {
         var n = 0;
-        foreach (var path in Directory.EnumerateFileSystemEntries(Dir).Where(e => match(Path.GetFileName(e))).ToList())
+        var state = StateDir;
+        if (!Directory.Exists(state)) return 0;
+        foreach (var path in Directory.EnumerateFileSystemEntries(state).Where(e => match(Path.GetFileName(e))).ToList())
         {
             try
             {
@@ -492,6 +524,17 @@ static class Aether
         return list;
     }
 
+    // "[-] the scan reached gateways only with the server name X; switching to it" (core 2.5.0 prober).
+    public static string? SwitchedSni(string line)
+    {
+        const string marker = "only with the server name ";
+        var at = line.IndexOf(marker, StringComparison.Ordinal);
+        if (at < 0) return null;
+        var name = line[(at + marker.Length)..].Split(';', ' ')[0];
+        try { return CoreOptions.NormalizeMasqueSni(name) is { Length: > 0 } n && !n.Contains(',') ? n : null; }
+        catch (FormatException) { return null; }
+    }
+
     public static bool MasqueTunnelValidated(string line) =>
         line.Contains("tunnel validated", StringComparison.Ordinal) &&
         !line.Contains("wireguard tunnel validated", StringComparison.Ordinal);
@@ -515,9 +558,11 @@ static class Aether
         if (tor) args.AddRange(["--tor-bind", $"127.0.0.1:{SocksPort}"]);
         if (psiphon) args.AddRange(["--psiphon-bind", $"127.0.0.1:{SocksPort}"]);
         args.AddRange([p.HttpFlag, $"127.0.0.1:{CoreHttpPort}"]);
+        var state = StateDir;
+        Directory.CreateDirectory(state);
         var info = new ProcessStartInfo(Exe)
         {
-            WorkingDirectory = Dir, UseShellExecute = false, CreateNoWindow = true,
+            WorkingDirectory = state, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
             StandardInputEncoding = new UTF8Encoding(false)
@@ -537,6 +582,8 @@ static class Aether
         try
         {
             var proc = new Process { StartInfo = CreateStartInfo(p, options, scan, freshScan, masqueSniOverride) };
+            if (proc.StartInfo.WorkingDirectory == UserStateDir)
+                log("Core files beside the app are locked by an earlier administrator (TUN mode) run; using this user's own core folder.");
             try { proc.Start(); }
             catch { proc.Dispose(); throw; }
             _ = PumpOutputAsync(proc.StandardOutput, log);

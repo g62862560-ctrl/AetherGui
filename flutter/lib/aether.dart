@@ -865,7 +865,9 @@ class Aether {
 
     final personal = CoreOptions.normalizeMasqueSni(configured).split(',');
     final last = CoreOptions.normalizeMasqueSni(lastGood);
-    if (suggestions == null || suggestions.contains(last) || personal.contains(last)) {
+    if (suggestions == null ||
+        suggestions.contains(last) ||
+        personal.contains(last)) {
       add(last);
     }
     for (final name in personal) {
@@ -878,6 +880,20 @@ class Aether {
           ..shuffle(random ?? Random());
     list.addAll(rest);
     return list;
+  }
+
+  // "[-] the scan reached gateways only with the server name X; switching to it" (core 2.5.0 prober).
+  static String? switchedSni(String line) {
+    const marker = 'only with the server name ';
+    final at = line.indexOf(marker);
+    if (at < 0) return null;
+    final name = line.substring(at + marker.length).split(RegExp('[; ]')).first;
+    try {
+      final n = CoreOptions.normalizeMasqueSni(name);
+      return n.isNotEmpty && !n.contains(',') ? n : null;
+    } on FormatException {
+      return null;
+    }
   }
 
   static bool masqueTunnelValidated(String line) =>

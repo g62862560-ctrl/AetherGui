@@ -27,6 +27,7 @@ public partial class Form1 : Form
     private Dictionary<int, int> _connectMs = []; // last connection time by preset; -1 means failed
     private Dictionary<int, ProtocolStat> _stats = []; // history shown in Core settings > Auto order
     private string _lastMasqueSni = "";
+    private bool _newNetwork; // gateways and server names that worked on the old network may be blocked on this one
     private readonly SniFeed _sniFeed;
     private readonly CancellationTokenSource _feedStop = new();
 
@@ -392,31 +393,30 @@ public partial class Form1 : Form
     // Returns when the preset fails to connect within the timeout, or after a connected session drops.
     private async Task ConnectAndMonitorAsync(Preset p, string scan, int startupSeconds, HashSet<string> tried, CancellationToken ct)
     {
+        // The core tries every name of the list in one scan (the first one most), so one run covers the batch.
         var names = Aether.SniAttempts(p, _coreOptions, _lastMasqueSni, tried, _sniFeed.PublishedNames);
-        for (var i = 0; i < names.Count; i++)
+        var list = names[0] is null ? null : string.Join(",", names);
+        while (true)
         {
             ct.ThrowIfCancellationRequested();
             await WaitForNetworkAsync(ct);
             ct.ThrowIfCancellationRequested();
-            if (names[i] is { } sni)
-                Log($"{p.Name}: trying SNI {sni} ({i + 1}/{names.Count}).", Palette.Connecting);
-            // Only the last name of a pass may count a failure: one protocol pass is one try in the history.
-            var result = await ConnectAttemptAsync(p, scan, startupSeconds, ct, names[i], countFailure: i == names.Count - 1);
+            if (list is not null) Log($"{p.Name}: trying server names {list.Replace(",", ", ")}.", Palette.Connecting);
+            var result = await ConnectAttemptAsync(p, scan, startupSeconds, ct, list);
             ct.ThrowIfCancellationRequested();
-            if (result == AttemptResult.Done) return;
-            if (result == AttemptResult.Offline) { i--; continue; } // the same name once the network returns
-            if (names[i] is { } name)
+            if (result == AttemptResult.Offline) continue; // the same names once the network returns
+            if (result == AttemptResult.Failed && list is not null)
             {
-                tried.Add(name);
-                Log($"{p.Name}: SNI {name} failed.", Palette.Connecting);
+                foreach (var name in names) tried.Add(name!); // the next pass of this protocol takes the next names
+                Log($"{p.Name}: none of these server names worked.", Palette.Connecting);
             }
-            if (i + 1 < names.Count) await Task.Delay(1000, ct);
+            return;
         }
     }
 
     private enum AttemptResult { Done, Failed, Offline }
 
-    private async Task<AttemptResult> ConnectAttemptAsync(Preset p, string scan, int startupSeconds, CancellationToken ct, string? activeSni, bool countFailure = true)
+    private async Task<AttemptResult> ConnectAttemptAsync(Preset p, string scan, int startupSeconds, CancellationToken ct, string? activeSni)
     {
         ct.ThrowIfCancellationRequested();
         Log($"Trying {p.Name}...");
@@ -438,13 +438,15 @@ public partial class Form1 : Form
         var readyMarker = Aether.ReadyMarker(p);
         bool coreReady = readyMarker is null, dropped = false;
         var masqueValidated = false;
+        var workingSni = activeSni?.Split(',')[0]; // the core leads with the first name
         // Remembered gateways just failed or dropped here: scan for a new one instead of retrying them.
         var presetIndex = Array.IndexOf(Aether.Presets, p);
-        var freshScan = _droppedPreset == presetIndex || _connectMs.GetValueOrDefault(presetIndex) < 0;
+        var freshScan = _newNetwork || _droppedPreset == presetIndex || _connectMs.GetValueOrDefault(presetIndex) < 0;
         var proc = _process = Aether.Start(p, line =>
         {
             if (!coreReady && line.Contains(readyMarker!)) coreReady = true;
             if (!masqueValidated && Aether.MasqueTunnelValidated(line)) masqueValidated = true;
+            if (Aether.SwitchedSni(line) is { } switched) workingSni = switched;
             if (_connected && Aether.IsTunnelDrop(line)) dropped = true;
             Log(line);
         }, _coreOptions, scan, freshScan, activeSni);
@@ -457,8 +459,7 @@ public partial class Form1 : Form
             activeSni is null ? null : token => FirstPingFailedAsync(token, requireInternet: true));
         var index = presetIndex;
         var stat = _stats.GetValueOrDefault(index) ?? new ProtocolStat(); // before this try
-        if (connected || countFailure)
-            RecordTry(index, stat.After(connected, took.ElapsedMilliseconds), connected ? (int)took.ElapsedMilliseconds : -1);
+        RecordTry(index, stat.After(connected, took.ElapsedMilliseconds), connected ? (int)took.ElapsedMilliseconds : -1);
         if (!connected)
         {
             if (Aether.NetworkSignature().Length == 0)
@@ -478,16 +479,17 @@ public partial class Form1 : Form
         ct.ThrowIfCancellationRequested();
         _connected = true;
         _ = _sniFeed.CheckAsync(connected: true, token: _feedStop.Token);
-        if (activeSni is not null)
+        if (workingSni is not null)
         {
-            Log($"{p.Name}: SNI {activeSni} connected.", Palette.Connected);
-            if (_lastMasqueSni != activeSni)
+            Log($"{p.Name}: server name {workingSni} connected.", Palette.Connected);
+            if (_lastMasqueSni != workingSni)
             {
-                _lastMasqueSni = activeSni;
-                SaveSetting("LastMasqueSni", activeSni);
+                _lastMasqueSni = workingSni;
+                SaveSetting("LastMasqueSni", workingSni);
             }
         }
         _droppedPreset = -1;
+        _newNetwork = false;
         _restart = null;
         _lastReason = null;
         ShowLastReason();
@@ -576,7 +578,14 @@ public partial class Form1 : Form
         {
             _restart = null;
             _connection.Retry = p;
-            if (restart == "network") _lastReason = "The network changed";
+            if (restart == "network")
+            {
+                _lastReason = "The network changed";
+                _newNetwork = true;
+                _lastMasqueSni = "";
+                SaveSetting("LastMasqueSni", "");
+                Log("New network: saved gateway and server name cleared.", Palette.Connecting);
+            }
             Log($"{p.Name}: {(restart == "network" ? "network changed" : "new scan")}; reconnecting with a fresh scan.", Palette.Connecting);
         }
         else
@@ -809,7 +818,7 @@ public partial class Form1 : Form
     private void ShowProxyInfo()
     {
         chkShowLog.Checked = true; // the info is written to the log
-        var secrets = Directory.GetFiles(AppContext.BaseDirectory, "aether*.toml").Length;
+        var secrets = Directory.Exists(Aether.StateDir) ? Directory.GetFiles(Aether.StateDir, "aether*.toml").Length : 0;
         var head = Color.Blue; Color? info = null; var tip = Color.DarkOrange;
         Log("=== Proxy info ===", head);
         Log($"System proxy: {SystemProxy.Status()}", info);
@@ -820,7 +829,7 @@ public partial class Form1 : Form
         Log("Presets: " + string.Join(", ", Aether.Presets.Select(p => p.Name)), info);
         Log("Cleanup: form close, --watchdog copy, hidden PowerShell guard, reset on startup.", info);
         Log("=== Recommendations ===", head);
-        Log($"1. {secrets} aether*.toml file(s) beside the exe hold private keys/tokens: keep this folder private, rotate keys if shared.", tip);
+        Log($"1. {secrets} aether*.toml file(s) in {Aether.StateDir} hold private keys/tokens: keep this folder private, rotate keys if shared.", tip);
         Log("2. Enable 'Set system proxy' only when needed; anything with its own proxy settings can bypass it.", tip);
         Log($"3. Auto rotates the default protocols ({(int)numTrySeconds.Value}s each), or your own order from Core settings > Auto order. Psiphon may need a longer try time.", tip);
     }

@@ -138,7 +138,16 @@ void main() {
 
   test('an empty central feed keeps only personal names', () {
     final preset = Aether.presets.firstWhere(Aether.presetUsesMasque);
-    expect(Aether.sniAttempts(preset, const CoreOptions(), 'removed.example', {}, []), [null]);
+    expect(
+      Aether.sniAttempts(
+        preset,
+        const CoreOptions(),
+        'removed.example',
+        {},
+        [],
+      ),
+      [null],
+    );
     expect(
       Aether.sniCandidates(
         lastGood: 'TWO.example',
@@ -410,5 +419,24 @@ void main() {
       'chatgpt.com,example.org,github.com',
     );
     expect(tester.takeException(), isNull);
+  });
+
+  test('reads the server name the core switched to', () {
+    expect(
+      Aether.switchedSni(
+        '[-] the scan reached gateways only with the server name github.com; switching to it',
+      ),
+      'github.com',
+    );
+    expect(
+      Aether.switchedSni(
+        '[-] the scan reached gateways only with the stun opener; switching to it',
+      ),
+      isNull,
+    );
+    expect(
+      Aether.switchedSni('[+] selected MASQUE gateway 1.2.3.4:443'),
+      isNull,
+    );
   });
 }
