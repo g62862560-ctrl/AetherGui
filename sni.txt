@@ -2,12 +2,9 @@ github.com
 speed.cloudflare.com
 chat.openai.com
 hcaptcha.com
-imagedelivery.net
-grok.com
 ws.chatgpt.com
 developers.cloudflare.com
 npmjs.com
-chess.com
 www.cloudflare.com
 android.chat.openai.com
 speedtest.org
@@ -18,4 +15,3 @@ tcr9i.chat.openai.com
 speedtest.net
 dash.cloudflare.com
 www.chatgpt.com
-static.cloudflareinsights.com
