@@ -220,14 +220,46 @@ public partial class Form1 : Form
         lblProxyInfo.ToolTipText = "HTTP and SOCKS5 are multiplexed on this local port. The proxy is available while connected.";
     }
 
-    // The log fills the empty space under the controls; showing it does not resize the window.
+    private const int MinLogHeight = 140, WideWindow = 760; // at 100% scaling
+    private bool WideLayout => connectionCard.Width >= LogicalToDeviceUnits(WideWindow);
+
+    // The log takes the space left under the controls, or the right side of a wide window at full height.
+    private void FitLog()
+    {
+        if (!chkShowLog.Checked || WindowState == FormWindowState.Minimized) return;
+        var wide = WideLayout;
+        if (shell.GetColumn(logPanel) != (wide ? 1 : 0))
+        {
+            shell.SuspendLayout();
+            shell.ColumnStyles[0].Width = wide ? 45 : 100;
+            shell.ColumnStyles[1].Width = wide ? 55 : 0;
+            logPanel.Margin = wide ? new Padding(LogicalToDeviceUnits(12), 0, 0, 0) : Padding.Empty;
+            shell.SetCellPosition(logPanel, wide ? new TableLayoutPanelCellPosition(1, 0) : new TableLayoutPanelCellPosition(0, 1));
+            shell.ResumeLayout(true);
+        }
+        FitLogHeight();
+    }
+
+    private void FitLogHeight()
+    {
+        var free = connectionCard.ClientSize.Height - shell.Padding.Vertical - (shell.GetColumn(logPanel) == 1 ? 0 : controlLayout.Height);
+        logPanel.Height = Math.Max(LogicalToDeviceUnits(MinLogHeight), free);
+    }
+
     private void ShowLog(bool show)
     {
-        int delta = txtMiniLog.Height + txtMiniLog.Margin.Vertical + btnCopyLog.Height + btnCopyLog.Margin.Vertical;
-        txtMiniLog.Visible = show;
-        btnCopyLog.Visible = show;
-        if (!show) btnCopyLog.Text = "Copy log";
-        if (WindowState != FormWindowState.Normal) return;
+        int delta = LogicalToDeviceUnits(MinLogHeight);
+        logPanel.Visible = txtMiniLog.Visible = btnCopyLog.Visible = show;
+        if (!show)
+        {
+            btnCopyLog.Text = "Copy log";
+            // The controls take the whole width again.
+            shell.ColumnStyles[0].Width = 100;
+            shell.ColumnStyles[1].Width = 0;
+            shell.SetCellPosition(logPanel, new TableLayoutPanelCellPosition(0, 1));
+        }
+        FitLog();
+        if (WindowState != FormWindowState.Normal || WideLayout) return;
         var area = Screen.FromControl(this).WorkingArea;
         Height = Math.Min(Height + (show ? delta : -delta), area.Height);
         if (Visible && Bottom > area.Bottom) Top = area.Bottom - Height;

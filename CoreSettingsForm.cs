@@ -3,14 +3,14 @@ namespace AetherGui;
 sealed class CoreSettingsForm : Form
 {
     public CoreOptions Options { get; private set; }
-    private readonly ComboBox _psiphonRegion = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 290, AccessibleName = "Psiphon server country", DisplayMember = nameof(Psiphon.Country.Label) };
-    private readonly ComboBox _masqueSni = new() { DropDownStyle = ComboBoxStyle.DropDown, Width = 420, AccessibleName = "MASQUE server name (SNI)" };
+    private readonly ComboBox _psiphonRegion = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Top, AccessibleName = "Psiphon server country", DisplayMember = nameof(Psiphon.Country.Label) };
+    private readonly ComboBox _masqueSni = new() { DropDownStyle = ComboBoxStyle.DropDown, Dock = DockStyle.Top, AccessibleName = "MASQUE server name (SNI)" };
     private readonly CheckBox _autoMasqueSni = new() { Text = "Auto random SNI (last working first, then random)", AutoSize = true };
     private readonly TextBox _arguments = Editor();
     private readonly TextBox _environment = Editor();
     private readonly NumericUpDown _timeout = new() { Minimum = 30, Maximum = 3600, Width = 120 };
     private readonly NumericUpDown _port = new() { Minimum = 1024, Maximum = 65535, Width = 100, Value = Aether.ProxyPort, AccessibleName = "Proxy port (HTTP and SOCKS5)" };
-    private readonly ComboBox _testUrl = new() { DropDownStyle = ComboBoxStyle.DropDown, Width = 420, Text = Aether.TestUrl, AccessibleName = "Delay test URL" };
+    private readonly ComboBox _testUrl = new() { DropDownStyle = ComboBoxStyle.DropDown, Dock = DockStyle.Top, Text = Aether.TestUrl, AccessibleName = "Delay test URL" };
     private readonly IReadOnlyDictionary<int, int> _connectMs;
     private readonly IReadOnlyDictionary<int, ProtocolStat> _stats;
     // Drawn by hand so each row can show how the protocol did next to its name.
@@ -129,7 +129,9 @@ sealed class CoreSettingsForm : Form
         portRow.Controls.AddRange([new Label { Text = "Proxy port (HTTP + SOCKS5)", AutoSize = true }, _port]);
         Add(portRow);
         _testUrl.Items.AddRange(Aether.TestUrlSuggestions); // editable: pick one or type your own
-        var urlRow = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
+        var urlRow = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty };
+        urlRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        urlRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         urlRow.Controls.AddRange([new Label { Text = "Delay test URL", AutoSize = true }, _testUrl]);
         Add(urlRow);
         var psiphonTab = new TabPage("Psiphon") { Padding = new Padding(12), BackColor = Palette.Background };

@@ -74,7 +74,7 @@ partial class Form1
     private CheckBox chkTheme = null!;
     private ToolStripMenuItem chkPsiphon = null!;
     private ProgressBar prgConnecting = null!;
-    private TableLayoutPanel shell = null!;
+    private TableLayoutPanel shell = null!, controlLayout = null!, logPanel = null!;
     private Panel connectionCard = null!;
     private MenuStrip menu = null!;
     private StatusStrip statusBar = null!;
@@ -268,7 +268,7 @@ partial class Form1
         btnNewScan.Click += (_, _) => NewScan();
         statCards.Controls.Add(btnPing, 0, 1);
         statCards.Controls.Add(btnNewScan, 1, 1);
-        lblLastReason = new Label { AutoSize = true, Visible = false, ForeColor = Palette.MutedText, Tag = Palette.MutedText, Margin = new Padding(0, 0, 0, 6), AccessibleName = "Last disconnect" };
+        lblLastReason = new Label { AutoSize = true, Dock = DockStyle.Top, Visible = false, ForeColor = Palette.MutedText, Tag = Palette.MutedText, Margin = new Padding(0, 0, 0, 6), AccessibleName = "Last disconnect" };
 
         // Exit location: only the country flag, shown while connected. Never show the exit IP.
         exitPanel = new FlowLayoutPanel { Anchor = AnchorStyles.Right, AutoSize = true, WrapContents = false, Margin = new Padding(8, 0, 0, 0), Visible = false, AccessibleName = "Exit location" };
@@ -277,7 +277,7 @@ partial class Form1
         exitPanel.Controls.Add(exitFlag);
         exitPanel.Controls.Add(exitText);
 
-        var controlLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Margin = Padding.Empty };
+        controlLayout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Margin = Padding.Empty };
         controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         var connection = Section(controlLayout, "Connection");
         status.Controls.Add(exitPanel, 1, 0);
@@ -302,13 +302,13 @@ partial class Form1
         network.Controls.Add(chkDirectIran);
         network.Controls.Add(new Label
         {
-            Text = ".ir, banks and Iranian apps skip the tunnel · Not in TUN mode", AutoSize = true,
+            Text = ".ir, banks and Iranian apps skip the tunnel · Not in TUN mode", AutoSize = true, Dock = DockStyle.Top,
             Font = new Font("Segoe UI", 8.25F), Margin = new Padding(0, 0, 0, 8), Tag = Palette.MutedText
         });
         network.Controls.Add(chkTun);
         network.Controls.Add(new Label
         {
-            Text = "All applications · Requires administrator", AutoSize = true,
+            Text = "All applications · Requires administrator", AutoSize = true, Dock = DockStyle.Top,
             Font = new Font("Segoe UI", 8.25F), Margin = Padding.Empty, Tag = Palette.MutedText
         });
 
@@ -333,19 +333,25 @@ partial class Form1
         var controlScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty }; // scrollbar only when needed
         connectionCard = controlScroll;
         connectionCard.Name = "connectionPanel";
-        shell = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(12, 10, 12, 2), ColumnCount = 1 };
+        shell = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(12, 10, 12, 2), ColumnCount = 2 };
         shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        shell.Controls.Add(controlLayout);
-        txtMiniLog.Margin = new Padding(0, 0, 0, 10);
-        txtMiniLog.Height = 100;
-        txtMiniLog.Dock = DockStyle.Top;
-        shell.Controls.Add(txtMiniLog);
+        shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 0)); // the log's column in a wide window, see FitLog
+        shell.Controls.Add(controlLayout, 0, 0);
+        txtMiniLog.Margin = new Padding(0, 0, 0, 6);
+        logPanel = new TableLayoutPanel { Name = "logPanel", Dock = DockStyle.Top, Height = MinLogHeight, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty, Visible = false };
+        logPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        logPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        logPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        logPanel.Controls.Add(txtMiniLog, 0, 0);
         btnCopyLog = ClassicButton("Copy log");
         btnCopyLog.AccessibleDescription = "Copy the activity log with passwords and tokens removed";
         btnCopyLog.Visible = false;
         btnCopyLog.Anchor = AnchorStyles.Right;
-        shell.Controls.Add(btnCopyLog);
+        logPanel.Controls.Add(btnCopyLog, 0, 1);
+        shell.Controls.Add(logPanel, 0, 1);
         controlScroll.Controls.Add(shell);
+        Resize += (_, _) => FitLog(); // raised after the form's own layout, so the log can change columns safely
+        controlLayout.SizeChanged += (_, _) => FitLogHeight();
 
         Text = "Aether — Private network client";
         AutoScaleDimensions = new SizeF(96F, 96F); // without this, AutoScaleMode.Dpi does nothing and text renders tiny on high-DPI screens

@@ -636,6 +636,30 @@ static class Checks
             Check(showLog.Bottom <= InForm(main.Controls.Find("connectionPanel", true)[0]).Bottom - 8, $"All controls fit while connecting ({showLog.Bottom} vs panel {InForm(main.Controls.Find("connectionPanel", true)[0]).Bottom})");
         }
         {
+            // The log and the controls follow the window: under the controls when narrow, beside them when wide.
+            using var main = new Form1();
+            var toggle = All(main).OfType<CheckBox>().First(c => c.Text == "Show latest activity");
+            toggle.Checked = false; toggle.Checked = true;
+            var log = main.Controls.Find("logPanel", true)[0];
+            var card = main.Controls.Find("connectionPanel", true)[0];
+            var shots = Environment.GetEnvironmentVariable("AETHER_SHOT_DIR");
+            if (shots is not null) { main.Show(); Application.DoEvents(); }
+            foreach (var (w, h) in new[] { (400, 360), (460, 760), (600, 960), (740, 960), (1000, 700), (1600, 960), (460, 960) })
+            {
+                main.Size = new Size(w, h); main.PerformLayout(); Application.DoEvents();
+                Rectangle l = InForm(log), p = InForm(card), c = InForm(All(main).First(x => x.AccessibleName == "Connection protocol"));
+                bool wide = w >= 1000, tall = h >= 900;
+                Check(l.Right <= p.Right && c.Right <= p.Right && log.Height >= 140
+                    && (wide ? l.Left > c.Right && Math.Abs(l.Bottom - p.Bottom) <= 4 : l.Top > c.Bottom && l.Width >= p.Width - 50)
+                    && (!tall || Math.Abs(l.Bottom - p.Bottom) <= 4), $"The log follows a {w}x{h} window (log {l}, panel {p})");
+                if (shots is null) continue;
+                using var shot = new Bitmap(main.Width, main.Height);
+                main.DrawToBitmap(shot, new Rectangle(Point.Empty, main.Size));
+                shot.Save(Path.Combine(shots, $"size-{w}x{h}.png"));
+            }
+            main.Close();
+        }
+        {
             using var main = new Form1();
             var cards = All(main).OfType<TableLayoutPanel>().Single(t => t.AccessibleName == "Connected protocol stats");
             Check(!cards.Visible && cards.Controls.OfType<TableLayoutPanel>().Count() == 1 && cards.Controls.OfType<Button>().Count() == 2, "One stats card and the Ping and New scan buttons, hidden until connected");
