@@ -40,6 +40,16 @@ static class AppearanceChecks
             check(form.BackColor == SystemColors.Control && log.BackColor == SystemColors.Window
                 && log.Text == logText && settings.GetValue("Theme") is 0, "The toggle restores Windows light without clearing activity");
 
+            var notice = GetField<ToolStripMenuItem>(form, "btnUpdateNotice");
+            check(!notice.Available, "No update notice before a check finds one");
+            var core = Aether.PinnedCoreVersion;
+            form.ShowUpdateNotice(new(core, core, new Version(99, 0, 0), null));
+            check(notice.Available && notice.Text == "Update 99.0.0" && notice.Image is not null
+                && notice.Alignment == ToolStripItemAlignment.Right && notice.AccessibleName!.Contains("available"),
+                "A newer release shows an update icon with its version in the menu bar");
+            form.ShowUpdateNotice(new(core, core, Aether.AppVersion, null));
+            check(!notice.Available, "The notice goes away once everything is up to date");
+
             using var toggle = new ToggleSwitch("Paint check")
             {
                 Size = new Size(180, 22),

@@ -421,9 +421,11 @@ static class Aether
     internal static string PinnedCoreUrl =>
         $"https://github.com/CluvexStudio/Aether/releases/download/v{PinnedCoreVersion}/aether-windows-x86_64.zip";
 
-    private static HttpClient GitHub(TimeSpan timeout)
+    private static HttpClient GitHub(TimeSpan timeout, bool tunneled = false)
     {
-        var http = new HttpClient { Timeout = timeout };
+        var handler = new HttpClientHandler();
+        if (tunneled) handler.Proxy = new WebProxy($"http://127.0.0.1:{CoreHttpPort}");
+        var http = new HttpClient(handler) { Timeout = timeout };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("AetherGui");
         return http;
     }
@@ -438,15 +440,6 @@ static class Aether
     }
 
     // "v2.4.0", "aether 2.4.0" or "1.0.0.0" -> 2.4.0; always three parts so 1.0.0 equals 1.0.0.0.
-    public const int MaxStartupUpdateChecks = 2;
-
-    // Startup update checks run on the first two launches of each app version; a new version starts the count again.
-    public static (bool Check, int Count) StartupUpdateCheck(string current, string? savedVersion, int savedCount)
-    {
-        var count = savedVersion == current ? savedCount : 0;
-        return count < MaxStartupUpdateChecks ? (true, count + 1) : (false, count);
-    }
-
     public static Version? ParseVersion(string? text) =>
         Version.TryParse(text?.Trim().Split(' ').Last().TrimStart('v'), out var v) ? new Version(v.Major, v.Minor, Math.Max(v.Build, 0)) : null;
 
@@ -463,12 +456,14 @@ static class Aether
     {
         public bool CoreNewer => LatestCore is not null && (Core is null || LatestCore > Core);
         public bool GuiNewer => LatestGui is not null && LatestGui > AppVersion;
+        // Text of the menu bar notice. A missing core is not an update: Connect downloads it.
+        public string? Notice => GuiNewer ? $"Update {LatestGui}" : Core is not null && CoreNewer ? $"Core update {LatestCore}" : null;
     }
 
     // The core "update" is the pinned version; newer upstream cores arrive only with a reviewed GUI release.
-    public static async Task<Updates> CheckUpdatesAsync(CancellationToken ct)
+    public static async Task<Updates> CheckUpdatesAsync(CancellationToken ct, bool tunneled = false)
     {
-        using var http = GitHub(TimeSpan.FromSeconds(15));
+        using var http = GitHub(TimeSpan.FromSeconds(15), tunneled);
         using var gui = await LatestReleaseAsync(http, GuiRepo, ct);
         return new Updates(await InstalledCoreVersionAsync(ct), PinnedCoreVersion,
             ParseVersion(gui?.RootElement.GetProperty("tag_name").GetString()),

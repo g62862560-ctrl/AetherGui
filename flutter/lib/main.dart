@@ -157,7 +157,9 @@ class _HomePageState extends State<HomePage> {
   late final SniFeed _sniFeed = SniFeed(directory: Aether.dir);
   List<String>? _sniSuggestions;
   Future<void>? _sniRefresh;
-  Timer? _sniTimer;
+  Timer? _sniTimer, _updateTimer;
+  (String, String)? _update; // a newer release as (tag, page)
+  bool _updateChecked = false;
   String? _masqueSniError;
   String? _lastProtocol;
   String _lastMasqueSni = '';
@@ -399,6 +401,7 @@ class _HomePageState extends State<HomePage> {
     Aether.setVpnHandlers();
     _trafficTimer?.cancel();
     _sniTimer?.cancel();
+    _updateTimer?.cancel();
     _ct?.cancel();
     _killProcess();
     _scroll.dispose();
@@ -1263,6 +1266,9 @@ class _HomePageState extends State<HomePage> {
     }
     ct.check();
     _attemptConnected = true;
+    unawaited(
+      _checkUpdatesQuietly(),
+    ); // GitHub may be reachable only through the tunnel
     if (_vpn) _startTraffic();
     if (workingSni case final name?) {
       _step('${p.name}: server name $name connected.', seaGreen);
@@ -1583,57 +1589,77 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  // A new release is offered in a dialog, at startup too, so it is seen with the log hidden;
-  // only the button also reports "up to date" and failures.
-  Future<void> _checkUpdates({required bool interactive}) async {
+  // The published release as (tag, page) when it is newer than this app. Also shows or hides the Home icon.
+  Future<(String, String)?> _findUpdate({int? proxyPort}) async {
+    final mine = Aether.parseVersion(await Aether.appVersion());
+    final latest = await Aether.latestGuiRelease(proxyPort: proxyPort);
+    final theirs = Aether.parseVersion(latest?.$1);
+    final newer =
+        latest != null &&
+        mine != null &&
+        theirs != null &&
+        Aether.isNewer(theirs, mine) &&
+        latest.$2.startsWith('https://github.com/');
+    if (!mounted) return null;
+    _updateChecked = true;
+    setState(() => _update = newer ? latest : null);
+    return _update;
+  }
+
+  // Every launch, and again once connected if that failed: shows the Home icon, never a dialog.
+  Future<void> _checkUpdatesQuietly() async {
+    if (_updateChecked) return;
+    try {
+      // This app is outside its own VPN, so the tunnel is reached through the local proxy.
+      final found = await _findUpdate(
+        proxyPort: _attemptConnected && _ct != null ? Aether.httpPort : null,
+      );
+      if (found != null) _log('Aether ${found.$1} is available.', Colors.blue);
+    } catch (_) {} // offline or blocked: the next connect or launch tries again
+  }
+
+  Future<void> _checkUpdates() async {
     void tell(String msg) {
       _log(msg);
-      if (interactive && mounted) {
+      if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(msg)));
       }
     }
 
-    if (interactive) _log('Checking for updates...');
+    _log('Checking for updates...');
     try {
-      final have = await Aether.appVersion();
-      final latest = await Aether.latestGuiRelease();
-      final mine = Aether.parseVersion(have),
-          theirs = Aether.parseVersion(latest?.$1);
+      final found = await _findUpdate();
       if (!mounted) return;
-      if (latest == null ||
-          mine == null ||
-          theirs == null ||
-          !Aether.isNewer(theirs, mine)) {
-        if (interactive) tell('Up to date: Aether $have.');
-        return;
-      }
-      _log('Aether ${latest.$1} is available (you have $have).', Colors.blue);
-      if (!latest.$2.startsWith('https://github.com/')) return;
-      final open = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Update available'),
-          content: Text(
-            'Aether ${latest.$1} is available (you have $have). Open the download page?',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Later'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Open'),
-            ),
-          ],
-        ),
-      );
-      if (open == true) await Aether.openUrl(latest.$2);
+      if (found == null) return tell('Up to date: Aether $_appVersion.');
+      await _offerUpdate(found);
     } catch (e) {
-      if (interactive) tell('Update check failed: $e');
+      tell('Update check failed: $e');
     }
+  }
+
+  Future<void> _offerUpdate((String, String) release) async {
+    final open = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Update available'),
+        content: Text(
+          'Aether ${release.$1} is available (you have $_appVersion). Open the download page?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Later'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Open'),
+          ),
+        ],
+      ),
+    );
+    if (open == true) await Aether.openUrl(release.$2);
   }
 
   void _showProxyInfo() {
@@ -1726,7 +1752,9 @@ class _HomePageState extends State<HomePage> {
     } catch (e) {
       if (mounted) _log('Could not load local release information: $e');
     }
-    if (mounted) await _checkUpdates(interactive: false);
+    if (!mounted) return;
+    // Lets the screen settle and an automatic connect start first.
+    _updateTimer = Timer(const Duration(seconds: 5), _checkUpdatesQuietly);
   }
 
   ConnectionProgress? _progress;
@@ -1861,6 +1889,20 @@ class _HomePageState extends State<HomePage> {
           style: TextStyle(fontWeight: FontWeight.w700),
         ),
         actions: [
+          if (_update case final update?)
+            // Like the title beside it, limited so large text cannot push the bar off a small screen.
+            MediaQuery.withClampedTextScaling(
+              maxScaleFactor: 1.3,
+              child: Tooltip(
+                message: 'Aether ${update.$1} is available',
+                child: TextButton.icon(
+                  key: const Key('updateNotice'),
+                  onPressed: () => _offerUpdate(update),
+                  icon: const Icon(Icons.arrow_circle_up_rounded),
+                  label: Text('Update ${update.$1.replaceFirst('v', '')}'),
+                ),
+              ),
+            ),
           IconButton(
             tooltip: 'Settings',
             icon: const Icon(Icons.settings_outlined),
@@ -3205,7 +3247,7 @@ class _HomePageState extends State<HomePage> {
         ListTile(
           leading: const Icon(Icons.system_update_outlined),
           title: const Text('Check for updates'),
-          onTap: () => _checkUpdates(interactive: true),
+          onTap: _checkUpdates,
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,

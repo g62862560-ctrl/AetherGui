@@ -50,6 +50,7 @@ partial class Form1
     private ToolStripMenuItem btnCoreSettings = null!;
     private ToolStripMenuItem btnCoreInput = null!;
     private ToolStripMenuItem btnUpdates = null!;
+    private ToolStripMenuItem btnUpdateNotice = null!;
     private Label lblStatus = null!;
     private TableLayoutPanel statCards = null!; // shown only while connected
     private Label statPing = null!, statHistory = null!;
@@ -176,7 +177,9 @@ partial class Form1
         btnCoreInput = new ToolStripMenuItem("Core &input...") { Enabled = false };
         btnCoreInput.Click += async (_, _) => await SendCoreInputAsync();
         btnUpdates = new ToolStripMenuItem("Check for &updates...") { AccessibleDescription = "Check for a new AetherGui release and a newer core" };
-        btnUpdates.Click += async (_, _) => await CheckUpdatesAsync(interactive: true);
+        btnUpdates.Click += async (_, _) => await CheckUpdatesAsync();
+        btnUpdateNotice = new ToolStripMenuItem { Alignment = ToolStripItemAlignment.Right, Available = false, ImageScaling = ToolStripItemImageScaling.None };
+        btnUpdateNotice.Click += async (_, _) => { if (_updates is { } found) await OfferUpdatesAsync(found); };
 
         // The connected protocol's history on this device; empty while not connected.
         lblStatus = new Label { Text = "●  Disconnected", ForeColor = Palette.Disconnected, AutoSize = true, Margin = new Padding(0, 0, 0, 0), AccessibleName = "Connection status: Disconnected" };
@@ -223,11 +226,11 @@ partial class Form1
         btnClearCache = new ToolStripMenuItem("&Clear cache") { AccessibleDescription = "Forget saved gateways and the Tor/Psiphon caches" };
         btnResetIdentity = new ToolStripMenuItem("Reset WARP &identity...") { AccessibleDescription = "Delete the WARP accounts; a new one is registered on the next connect" };
 
-        menu = new MenuStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, Dock = DockStyle.Top };
+        menu = new MenuStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, Dock = DockStyle.Top, ShowItemToolTips = true };
         menu.Items.AddRange([
             new ToolStripMenuItem("&Options", null, chkStartup, chkPsiphon, chkShareLan),
             new ToolStripMenuItem("&Tools", null, btnReset, new ToolStripSeparator(), btnCoreSettings, btnCoreInput, btnInfo, new ToolStripSeparator(), btnClearCache, btnResetIdentity),
-            new ToolStripMenuItem("&Help", null, btnUpdates)]);
+            new ToolStripMenuItem("&Help", null, btnUpdates), btnUpdateNotice]);
 
         var status = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Top, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
         status.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));

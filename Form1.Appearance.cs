@@ -49,6 +49,7 @@ public partial class Form1
             link.LinkColor = link.VisitedLinkColor = AppearanceColor(Palette.Accent);
         statusBar.BackColor = AppearanceBackground;
         statusBar.ForeColor = AppearanceText;
+        ApplyUpdateNoticeAppearance();
         ApplyStatusAppearance();
         foreach (var card in statCards.Controls.OfType<TableLayoutPanel>())
         {
@@ -66,6 +67,28 @@ public partial class Form1
         ApplyConnectAppearance();
         ApplyLogAppearance();
         Invalidate(true);
+    }
+
+    // Drawn, because the UI font has no update glyph: an up arrow on an accent disc.
+    private void ApplyUpdateNoticeAppearance()
+    {
+        var accent = AppearanceColor(Palette.Accent);
+        float size = LogicalToDeviceUnits(16);
+        var icon = new Bitmap((int)size, (int)size);
+        using (var g = Graphics.FromImage(icon))
+        using (var disc = new SolidBrush(accent))
+        using (var arrow = new Pen(AppearanceBackground, size / 8))
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.FillEllipse(disc, 0, 0, size - 1, size - 1);
+            float mid = (size - 1) / 2, top = size * 0.22f, wing = size * 0.22f;
+            g.DrawLine(arrow, mid, top, mid, size * 0.74f);
+            g.DrawLines(arrow, [new PointF(mid - wing, top + wing), new PointF(mid, top), new PointF(mid + wing, top + wing)]);
+        }
+        var old = btnUpdateNotice.Image;
+        btnUpdateNotice.Image = icon;
+        old?.Dispose();
+        btnUpdateNotice.ForeColor = accent;
     }
 
     private void ApplyStatusAppearance() => lblStatus.ForeColor = SystemInformation.HighContrast

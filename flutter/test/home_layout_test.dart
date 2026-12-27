@@ -47,6 +47,67 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('every launch checks for updates and shows an icon on Home', (
+    tester,
+  ) async {
+    final dir = Directory.systemTemp.createTempSync('aether-update-');
+    Aether.dir = dir.path;
+    Aether.exe = '${dir.path}/missing-core';
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const channel = MethodChannel('aether');
+    messenger.setMockMethodCallHandler(
+      channel,
+      (call) async => call.method == 'appVersion' ? '1.0.38' : null,
+    );
+    final real = Aether.latestGuiRelease;
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    // The test font is about twice as wide as Roboto, so this also stands for large text.
+    addTearDown(() {
+      Aether.latestGuiRelease = real;
+      messenger.setMockMethodCallHandler(channel, null);
+      tester.view.reset();
+      dir.deleteSync(recursive: true);
+    });
+    final notice = find.byKey(const Key('updateNotice'));
+    var tag = 'v1.0.39', checks = 0;
+    Aether.latestGuiRelease = ({int? proxyPort}) async {
+      checks++;
+      if (tag.isEmpty) throw const SocketException('blocked');
+      return (tag, 'https://github.com/x/releases/tag/$tag');
+    };
+    Future<void> launch() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(
+        MaterialApp(theme: Palette.theme, home: const HomePage()),
+      );
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+    }
+
+    for (var i = 1; i <= 3; i++) {
+      await launch();
+      expect(checks, i);
+      expect(notice, findsOneWidget);
+      expect(find.text('Update 1.0.39'), findsOneWidget);
+      expect(find.byType(AlertDialog), findsNothing);
+    }
+    expect(tester.takeException(), isNull);
+    expect(tester.getRect(notice).left, greaterThanOrEqualTo(0));
+    await tester.tap(notice);
+    await tester.pumpAndSettle();
+    expect(find.text('Update available'), findsOneWidget);
+    await tester.tap(find.text('Later'));
+    await tester.pumpAndSettle();
+
+    for (tag in ['v1.0.38', '']) {
+      await launch();
+      expect(notice, findsNothing);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('bundled release notes appear once after an upgrade', (
     tester,
   ) async {

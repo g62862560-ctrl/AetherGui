@@ -9,6 +9,7 @@ namespace AetherGui;
 public partial class Form1 : Form
 {
     private const int StartupDelayMs = 1000; // pause before the automatic connect on startup
+    private const int UpdateCheckDelayMs = 5000; // lets the window settle and an automatic connect start first
     private const string SettingsKey = @"Software\AetherGui";
 
     private readonly ConnectionService _connection = new();
@@ -27,6 +28,7 @@ public partial class Form1 : Form
     private Dictionary<int, int> _connectMs = []; // last connection time by preset; negative = failures in a row
     private Dictionary<int, ProtocolStat> _stats = []; // history shown in Core settings > Auto order
     private string? _lastProtocol;
+    private Aether.Updates? _updates; // the last successful check
     private readonly Queue<Func<CancellationToken, Task>> _firstSteps = new(); // before the Auto rotation; emptied once connected
     private string _lastMasqueSni = "";
     private bool _newNetwork; // gateways and server names that worked on the old network may be blocked on this one
@@ -39,8 +41,6 @@ public partial class Form1 : Form
         using var startupSettings = Registry.CurrentUser.OpenSubKey(SettingsKey);
         var lastSeenVersion = startupSettings?.GetValue("LastSeenAppVersion") as string;
         var hadSettings = startupSettings?.GetValue("OrderVersion") is int;
-        var updateChecksVersion = startupSettings?.GetValue("UpdateChecksVersion") as string;
-        var updateChecks = startupSettings?.GetValue("UpdateChecks") as int? ?? 0;
         InitializeComponent();
         _sniFeed = new SniFeed(Log);
         chkRealDelayTest.Checked = Aether.RealDelayTest;
@@ -190,13 +190,7 @@ public partial class Form1 : Form
             if (IsDisposed || Disposing) return;
             if (Aether.ParseVersion(lastSeenVersion) is not { } previous || current > previous)
                 SaveSetting("LastSeenAppVersion", current.ToString());
-            var (checkUpdates, checks) = Aether.StartupUpdateCheck(current.ToString(), updateChecksVersion, updateChecks);
-            if (checkUpdates)
-            {
-                SaveSetting("UpdateChecksVersion", current.ToString());
-                SaveSetting("UpdateChecks", checks);
-                _ = CheckUpdatesAsync(interactive: false);
-            }
+            _ = CheckUpdatesQuietlyAsync(UpdateCheckDelayMs);
             // Restarted as admin for TUN: resume the connection the user had running.
             if (TunMode.ElevatedForTun)
             {
@@ -640,6 +634,7 @@ public partial class Form1 : Form
         _connected = true;
         _firstSteps.Clear();
         _ = _sniFeed.CheckAsync(connected: true, token: _feedStop.Token);
+        _ = CheckUpdatesQuietlyAsync(0); // GitHub may be reachable only through the tunnel
         if (workingSni is not null) Log($"{p.Name}: server name {workingSni} connected.", Palette.Connected);
         void RememberRoute() => SaveRoute(p, activeSni is null ? null : workingSni);
         if (probeBeforeConnect || realDelayTest) RememberRoute();
@@ -896,23 +891,49 @@ public partial class Form1 : Form
                 MessageBoxDefaultButton.Button1, MessageBoxOptions.RightAlign | MessageBoxOptions.RtlReading);
     }
 
-    // Updates are offered in a dialog, at startup too, so they are seen with the log hidden; only the
-    // menu check also reports "up to date" and failures. The core is replaced only while disconnected,
-    // since a running aether.exe cannot be overwritten.
-    private async Task CheckUpdatesAsync(bool interactive)
+    // At startup, and again once connected if that failed: shows the menu bar notice, never a dialog.
+    private async Task CheckUpdatesQuietlyAsync(int delayMs)
     {
-        if (interactive) Log("Checking for updates...");
+        if (_updates is not null) return;
+        try
+        {
+            await Task.Delay(delayMs, _feedStop.Token);
+            var found = await Aether.CheckUpdatesAsync(_feedStop.Token, tunneled: _connected);
+            if (IsDisposed || _updates is not null) return;
+            ShowUpdateNotice(found);
+            if (found.Notice is { } text) Log($"{text} is available. Click it in the menu bar.", Color.Blue);
+        }
+        catch (Exception) { } // offline or blocked: the next connect or launch tries again
+    }
+
+    internal void ShowUpdateNotice(Aether.Updates found)
+    {
+        _updates = found;
+        btnUpdateNotice.Available = found.Notice is not null;
+        btnUpdateNotice.Text = found.Notice;
+        btnUpdateNotice.ToolTipText = btnUpdateNotice.AccessibleName = found.Notice is { } text ? $"{text} is available. Click to get it." : null;
+    }
+
+    private async Task CheckUpdatesAsync()
+    {
+        Log("Checking for updates...");
         Aether.Updates u;
         try { u = await Aether.CheckUpdatesAsync(CancellationToken.None); }
         catch (Exception ex)
         {
-            if (!interactive || IsDisposed) return;
+            if (IsDisposed) return;
             Log($"Update check failed: {ex.Message}");
             MessageBox.Show(this, $"Could not check for updates.\n\n{ex.Message}", "Check for updates", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
         if (IsDisposed) return;
+        ShowUpdateNotice(u);
+        await OfferUpdatesAsync(u);
+    }
 
+    // The core is replaced only while disconnected, since a running aether.exe cannot be overwritten.
+    private async Task OfferUpdatesAsync(Aether.Updates u)
+    {
         if (u.GuiNewer)
         {
             Log($"AetherGui {u.LatestGui} is available (you have {Aether.AppVersion}).", Color.Blue);
@@ -923,18 +944,22 @@ public partial class Form1 : Form
         if (u.CoreNewer)
         {
             Log($"Core {u.LatestCore} is available (you have {u.Core?.ToString() ?? "none"}).", Color.Blue);
-            if (_connection.IsRunning) { if (interactive) MessageBox.Show(this, $"Core {u.LatestCore} is available. Disconnect first, then check for updates again.", "Update available"); }
+            if (_connection.IsRunning) MessageBox.Show(this, $"Core {u.LatestCore} is available. Disconnect first, then try again.", "Update available");
             else if (MessageBox.Show(this, $"Update the core to {u.LatestCore}?", "Update available",
                          MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
             {
                 if (_connection.IsRunning) { Log("Disconnect first to update the core."); return; } // auto-connect may have started while asking
-                btnConnect.Enabled = btnUpdates.Enabled = false;
+                btnConnect.Enabled = btnUpdates.Enabled = btnUpdateNotice.Enabled = false;
                 if (await Aether.InstallCoreAsync($"Updating the core to {u.LatestCore}...", Log, CancellationToken.None))
-                    Log($"Core is now {await Aether.InstalledCoreVersionAsync(CancellationToken.None)}.");
-                btnConnect.Enabled = btnUpdates.Enabled = true;
+                {
+                    var installed = await Aether.InstalledCoreVersionAsync(CancellationToken.None);
+                    Log($"Core is now {installed}.");
+                    ShowUpdateNotice(u with { Core = installed });
+                }
+                btnConnect.Enabled = btnUpdates.Enabled = btnUpdateNotice.Enabled = true;
             }
         }
-        if (interactive && !u.GuiNewer && !u.CoreNewer)
+        if (!u.GuiNewer && !u.CoreNewer)
         {
             var upToDate = $"Up to date: AetherGui {Aether.AppVersion}, core {u.Core?.ToString() ?? "not installed"}.";
             Log(upToDate);

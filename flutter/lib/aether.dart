@@ -719,8 +719,12 @@ class Aether {
 
   // The latest GitHub release as (tag, page), or null when none is published yet (404).
   // The core is packed in the APK, so on Android a new core arrives with a new app release.
-  static Future<(String, String)?> latestGuiRelease() async {
+  static var latestGuiRelease = _latestGuiRelease; // replaced in tests
+  static Future<(String, String)?> _latestGuiRelease({int? proxyPort}) async {
     final http = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    if (proxyPort != null) {
+      http.findProxy = (_) => 'PROXY 127.0.0.1:$proxyPort';
+    }
     try {
       final req = await http.getUrl(
         Uri.parse('https://api.github.com/repos/$guiRepo/releases/latest'),
