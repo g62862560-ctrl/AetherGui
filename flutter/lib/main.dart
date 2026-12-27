@@ -793,6 +793,10 @@ class _HomePageState extends State<HomePage> {
       _coreOptions,
       _sniSuggestions,
     );
+    // One short try each before a saved route that does not use Psiphon.
+    final leads = saved == null || chosen >= 0
+        ? <Preset>[]
+        : Aether.psiphonFirst(saved, Aether.autoOrder(_connectMs, _order));
     try {
       if (!File(Aether.exe).existsSync())
         return _logError(
@@ -816,9 +820,11 @@ class _HomePageState extends State<HomePage> {
             await ct.delay(2000);
           }
         }
-        final resuming = saved != null;
-        final p = saved ?? untried.removeAt(0);
-        saved = null; // never consume a slot in the ordinary rotation
+        final leading = leads.isNotEmpty;
+        final resuming = !leading && saved != null;
+        final p = leading ? leads.removeAt(0) : saved ?? untried.removeAt(0);
+        if (!leading)
+          saved = null; // never consume a slot in the ordinary rotation
         final tried = triedSnis[p] ??= <String>{};
         final runs = resuming
             ? [_lastMasqueSni.isEmpty ? null : _lastMasqueSni]
@@ -829,7 +835,7 @@ class _HomePageState extends State<HomePage> {
                 tried,
                 _sniSuggestions,
                 chosen < 0,
-              );
+              ).take(leading ? 1 : 2).toList();
         final autoSni = chosen < 0 && runs.first != null;
         for (var i = 0; i < runs.length; i++) {
           final sni = runs[i];
@@ -850,7 +856,7 @@ class _HomePageState extends State<HomePage> {
                 : _trySeconds;
             final limit = resuming
                 ? Aether.resumeSeconds
-                : autoSni
+                : autoSni || leading
                 ? Aether.autoSniSeconds(seconds, i)
                 : seconds;
             if (resuming) {
@@ -865,9 +871,11 @@ class _HomePageState extends State<HomePage> {
               limit,
               attempt,
               sni: sni,
-              strictDeadline: resuming || autoSni,
+              strictDeadline: resuming || leading || autoSni,
               attemptLabel: resuming
                   ? 'Saved route'
+                  : leading
+                  ? 'Psiphon first'
                   : autoSni
                   ? 'SNI ${i + 1}/${runs.length}'
                   : null,
@@ -915,6 +923,10 @@ class _HomePageState extends State<HomePage> {
             );
             break;
           } finally {
+            if (_attemptConnected) {
+              leads.clear();
+              saved = null;
+            }
             attempt.cancel();
             _attempt = null;
             _nextRequested = false;
@@ -1662,7 +1674,7 @@ class _HomePageState extends State<HomePage> {
       tip,
     );
     _log(
-      '3. Auto retries the last working route for 15s. A fresh search starts with MASQUE HTTP/2 → Psiphon and MASQUE-in-MASQUE → Psiphon if enabled. Automatic SNI: up to five names per batch, 15s for the first batch and 20s for the second. Other protocols: $_trySeconds s each.',
+      '3. Auto retries the last working route for 15s; if it does not use Psiphon, the two MASQUE Psiphon routes get one try first. A fresh search starts with MASQUE HTTP/2 → Psiphon and MASQUE-in-MASQUE → Psiphon if enabled. Automatic SNI: up to five names per batch, 15s for the first batch and 20s for the second. Other protocols: $_trySeconds s each.',
       tip,
     );
   }

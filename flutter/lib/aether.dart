@@ -887,6 +887,16 @@ class Aether {
         : null;
   }
 
+  // Psiphon exits open more sites than WARP alone, so a saved route without Psiphon must not keep Auto from
+  // trying the two leading Psiphon routes again.
+  static List<Preset> psiphonFirst(Preset saved, Iterable<Preset> enabled) => [
+    if (!saved.args
+        .split(' ')
+        .any((a) => a == '--psiphon' || a == '--psiphon-only'))
+      for (final name in _preferredAutoPresets.take(2))
+        ...enabled.where((p) => p.name == name),
+  ];
+
   static int autoSniSeconds(int seconds, int attempt) =>
       min(seconds, attempt == 0 ? 15 : 20);
 

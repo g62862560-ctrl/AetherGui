@@ -83,9 +83,27 @@ static class Checks
             connection.Disconnect();
             return Task.CompletedTask;
         }, _ => Task.FromResult(true), () => savedOrder.Select(i => Aether.Presets[i]), _ => { },
-            resume: _ => { attempts.Add(1); return Task.CompletedTask; })
+            first: new([_ => { attempts.Add(0); return Task.CompletedTask; }, _ => { attempts.Add(1); return Task.CompletedTask; }]))
             .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
-        Check(attempts.SequenceEqual([1, 2]), "Try the saved route once before starting at the head of Auto");
+        Check(attempts.SequenceEqual([0, 1, 2]), "Each first step runs once, in order, before the head of Auto");
+
+        attempts.Clear();
+        var steps = new Queue<Func<CancellationToken, Task>>();
+        steps.Enqueue(async token => { attempts.Add(0); connection.Next(); await Task.Delay(5000, token); });
+        steps.Enqueue(_ => { attempts.Add(1); steps.Clear(); return Task.CompletedTask; });
+        steps.Enqueue(_ => { attempts.Add(9); return Task.CompletedTask; });
+        connection.RunAsync(-1, (_, _) => { attempts.Add(2); connection.Disconnect(); return Task.CompletedTask; },
+            _ => Task.FromResult(true), () => [Aether.Presets[0]], _ => { }, steps)
+            .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Check(attempts.SequenceEqual([0, 1, 2]), "Next moves to the next first step, and a connected step drops the rest");
+        {
+            Preset Named(string name) => Aether.Presets.Single(p => p.Name == name);
+            Preset h2Psiphon = Named("MASQUE HTTP/2 → Psiphon"), mimPsiphon = Named("MASQUE-in-MASQUE → Psiphon"), h2 = Named("MASQUE HTTP/2");
+            Check(Aether.PsiphonFirst(h2, [h2, mimPsiphon, h2Psiphon]).SequenceEqual([h2Psiphon, mimPsiphon])
+                && Aether.PsiphonFirst(h2, [h2, mimPsiphon]).SequenceEqual([mimPsiphon])
+                && Aether.PsiphonFirst(mimPsiphon, [h2, mimPsiphon, h2Psiphon]).Length == 0,
+                "A saved route without Psiphon lets the enabled Psiphon routes go first; a Psiphon route resumes at once");
+        }
 
         CancellationToken sessionToken = default;
         connection.RunAsync(0, (_, _) => throw new InvalidOperationException("Preparation failed"),

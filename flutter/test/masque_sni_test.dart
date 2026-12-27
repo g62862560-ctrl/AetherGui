@@ -186,6 +186,17 @@ void main() {
     );
   });
 
+  test('Psiphon routes go before a saved route without Psiphon', () {
+    Preset named(String n) => Aether.presets.firstWhere((p) => p.name == n);
+    final h2Psiphon = named('MASQUE HTTP/2 → Psiphon');
+    final mimPsiphon = named('MASQUE-in-MASQUE → Psiphon');
+    final h2 = named('MASQUE HTTP/2');
+    final all = [h2, mimPsiphon, h2Psiphon];
+    expect(Aether.psiphonFirst(h2, all), [h2Psiphon, mimPsiphon]);
+    expect(Aether.psiphonFirst(h2, [h2, mimPsiphon]), [mimPsiphon]);
+    expect(Aether.psiphonFirst(mimPsiphon, all), isEmpty);
+  });
+
   test('each Auto MASQUE route gets two five-name scans unless overridden', () {
     Aether.lyrebird = '/native/liblyrebird.so';
     Aether.psiphon = '/native/libpsiphon.so';

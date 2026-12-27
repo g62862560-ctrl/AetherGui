@@ -530,6 +530,12 @@ static class Aether
         return personal.Contains(sni) || published.Contains(sni) ? preset : null;
     }
 
+    // Psiphon exits open more sites than WARP alone, so a saved route without Psiphon must not keep Auto from
+    // trying the two leading Psiphon routes again.
+    public static Preset[] PsiphonFirst(Preset saved, IEnumerable<Preset> enabled) =>
+        saved.Args.Split(' ').Any(a => a is "--psiphon" or "--psiphon-only") ? []
+            : enabled.Where(p => PreferredPriority(p.Name) < 2).OrderBy(p => PreferredPriority(p.Name)).ToArray();
+
     public static int AutoSniSeconds(int seconds, int attempt) => Math.Min(seconds, attempt == 0 ? 15 : 20);
 
     public static IReadOnlyList<string?> SniAttempts(Preset p, CoreOptions options, string? lastGood = null, HashSet<string>? tried = null,

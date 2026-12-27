@@ -27,6 +27,7 @@ public partial class Form1 : Form
     private Dictionary<int, int> _connectMs = []; // last connection time by preset; negative = failures in a row
     private Dictionary<int, ProtocolStat> _stats = []; // history shown in Core settings > Auto order
     private string? _lastProtocol;
+    private readonly Queue<Func<CancellationToken, Task>> _firstSteps = new(); // before the Auto rotation; emptied once connected
     private string _lastMasqueSni = "";
     private bool _newNetwork; // gateways and server names that worked on the old network may be blocked on this one
     private readonly SniFeed _sniFeed;
@@ -332,21 +333,28 @@ public partial class Form1 : Form
         try
         {
             StartWatchdog();
-            var saved = Aether.ResumePreset(_lastProtocol, _lastMasqueSni,
-                chosen < 0 ? Aether.AutoOrder(_connectMs, Aether.SavedOrder) : [Aether.Presets[chosen]],
-                _coreOptions, _sniFeed.PublishedNames);
+            var enabled = chosen < 0 ? Aether.AutoOrder(_connectMs, Aether.SavedOrder) : [Aether.Presets[chosen]];
+            var saved = Aether.ResumePreset(_lastProtocol, _lastMasqueSni, enabled, _coreOptions, _sniFeed.PublishedNames);
             var triedSnis = new Dictionary<Preset, HashSet<string>>();
-            await _connection.RunAsync(chosen, (p, ct) =>
-                {
-                    if (!triedSnis.TryGetValue(p, out var tried)) triedSnis[p] = tried = [];
-                    return ConnectAndMonitorAsync(p, scan, startupSeconds, tried, chosen < 0, ct);
-                },
+            Task Connect(Preset p, bool once, CancellationToken ct)
+            {
+                if (!triedSnis.TryGetValue(p, out var tried)) triedSnis[p] = tried = [];
+                return ConnectAndMonitorAsync(p, scan, startupSeconds, tried, chosen < 0, once, ct);
+            }
+            _firstSteps.Clear();
+            if (saved is not null)
+            {
+                if (chosen < 0)
+                    foreach (var p in Aether.PsiphonFirst(saved, enabled)) _firstSteps.Enqueue(ct => Connect(p, true, ct));
+                _firstSteps.Enqueue(ct => ResumeAsync(saved, scan, ct));
+            }
+            await _connection.RunAsync(chosen, (p, ct) => Connect(p, false, ct),
                 PrepareConnectionAsync, () => Aether.AutoOrder(_connectMs, Aether.SavedOrder),
                 next =>
                 {
                     KillProcess();
                     Log($"Next protocol: {(next < 0 ? "Auto order" : Aether.Presets[next].Name)}.");
-                }, saved is null ? null : ct => ResumeAsync(saved, scan, ct));
+                }, _firstSteps);
         }
         catch (Exception ex) { Log($"Connection loop stopped ({ex.GetType().Name}): {ex.Message}"); }
         finally
@@ -498,20 +506,21 @@ public partial class Form1 : Form
         }
     }
 
-    private async Task ConnectAndMonitorAsync(Preset p, string scan, int startupSeconds, HashSet<string> tried, bool auto, CancellationToken ct)
+    private async Task ConnectAndMonitorAsync(Preset p, string scan, int startupSeconds, HashSet<string> tried, bool auto, bool once, CancellationToken ct)
     {
         var runs = Aether.SniAttempts(p, _coreOptions, _lastMasqueSni, tried, _sniFeed.PublishedNames, auto);
         var autoSni = auto && runs[0] is not null;
+        if (once) runs = [runs[0]];
         for (var i = 0; i < runs.Count;)
         {
             ct.ThrowIfCancellationRequested();
             await WaitForNetworkAsync(ct);
             ct.ThrowIfCancellationRequested();
             var sni = runs[i];
-            var seconds = autoSni ? Aether.AutoSniSeconds(startupSeconds, i) : startupSeconds;
+            var seconds = autoSni || once ? Aether.AutoSniSeconds(startupSeconds, i) : startupSeconds;
             if (sni is not null) Log($"{p.Name}: SNI {sni} ({i + 1}/{runs.Count}, {seconds}s).", Palette.Connecting);
-            var result = await ConnectAttemptAsync(p, scan, seconds, ct, sni, autoSni,
-                autoSni ? $"SNI {i + 1}/{runs.Count}" : null);
+            var result = await ConnectAttemptAsync(p, scan, seconds, ct, sni, autoSni || once,
+                once ? "Psiphon first" : autoSni ? $"SNI {i + 1}/{runs.Count}" : null);
             ct.ThrowIfCancellationRequested();
             if (result == AttemptResult.Offline) continue;
             if (result != AttemptResult.Failed || sni is null) return;
@@ -629,6 +638,7 @@ public partial class Form1 : Form
         }
         ct.ThrowIfCancellationRequested();
         _connected = true;
+        _firstSteps.Clear();
         _ = _sniFeed.CheckAsync(connected: true, token: _feedStop.Token);
         if (workingSni is not null) Log($"{p.Name}: server name {workingSni} connected.", Palette.Connected);
         void RememberRoute() => SaveRoute(p, activeSni is null ? null : workingSni);
@@ -978,7 +988,7 @@ public partial class Form1 : Form
         Log("=== Recommendations ===", head);
         Log($"1. {secrets} aether*.toml file(s) in {Aether.StateDir} hold private keys/tokens: keep this folder private, rotate keys if shared.", tip);
         Log("2. Enable 'Set system proxy' only when needed; anything with its own proxy settings can bypass it.", tip);
-        Log($"3. Auto retries the last working route for 15s. A fresh search starts with MASQUE HTTP/2 → Psiphon and MASQUE-in-MASQUE → Psiphon if enabled. Automatic SNI: up to five names per batch, 15s for the first batch and 20s for the second. Other protocols: {(int)numTrySeconds.Value}s each.", tip);
+        Log($"3. Auto retries the last working route for 15s; if it does not use Psiphon, the two MASQUE Psiphon routes get one try first. A fresh search starts with MASQUE HTTP/2 → Psiphon and MASQUE-in-MASQUE → Psiphon if enabled. Automatic SNI: up to five names per batch, 15s for the first batch and 20s for the second. Other protocols: {(int)numTrySeconds.Value}s each.", tip);
     }
 
     private void SetStat(Label value, string text, Color color)

@@ -22,9 +22,10 @@ internal sealed class ConnectionService
     }
 
     // Auto tries the current ranked list once per cycle; a manual choice repeats until Next.
+    // The steps in first run once before that; the caller empties the queue when one of them connects.
     public async Task RunAsync(int chosen, Func<Preset, CancellationToken, Task> connect,
         Func<CancellationToken, Task<bool>> prepare,
-        Func<IEnumerable<Preset>> autoOrder, Action<int> onNext, Func<CancellationToken, Task>? resume = null)
+        Func<IEnumerable<Preset>> autoOrder, Action<int> onNext, Queue<Func<CancellationToken, Task>>? first = null)
     {
         if (IsRunning) throw new InvalidOperationException("Connection loop already running.");
         using var session = new CancellationTokenSource();
@@ -42,7 +43,8 @@ internal sealed class ConnectionService
                 try
                 {
                     if (_nextRequested) attempt.Cancel();
-                    if (resume is not null) await resume(attempt.Token);
+                    var step = first is { Count: > 0 } ? first.Dequeue() : null;
+                    if (step is not null) await step(attempt.Token);
                     else
                     {
                         if (untried.Count == 0)
@@ -50,7 +52,7 @@ internal sealed class ConnectionService
                         await connect(untried.Dequeue(), attempt.Token);
                     }
                     if (Retry is { } retry) untried = new Queue<Preset>([retry, .. untried]);
-                    if (resume is null) await Task.Delay(1000, attempt.Token);
+                    if (step is null) await Task.Delay(1000, attempt.Token);
                 }
                 catch (OperationCanceledException) when (_nextRequested && !ct.IsCancellationRequested)
                 {
@@ -59,7 +61,6 @@ internal sealed class ConnectionService
                 }
                 finally
                 {
-                    resume = null;
                     _attempt = null;
                     _nextRequested = false;
                     Retry = null;
