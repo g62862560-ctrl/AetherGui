@@ -77,6 +77,59 @@ class _AetherAppState extends State<AetherApp> {
   );
 }
 
+class ConnectionProgress extends StatelessWidget {
+  const ConnectionProgress({
+    super.key,
+    required this.stage,
+    this.detail,
+    this.attempt,
+    this.elapsed,
+    this.limit,
+  });
+
+  final StartupStage stage;
+  final String? detail, attempt;
+  final Stream<int>? elapsed;
+  final int? limit;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = detail ?? stage.label;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          label,
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.titleSmall,
+        ),
+        const SizedBox(height: 8),
+        LinearProgressIndicator(
+          value: (stage.index + 1) / (StartupStage.values.length + 1),
+          semanticsLabel: 'Connection progress',
+          minHeight: 6,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        if (elapsed != null) ...[
+          const SizedBox(height: 6),
+          StreamBuilder<int>(
+            stream: elapsed,
+            initialData: 0,
+            builder: (context, seconds) => Text(
+              [
+                if (attempt != null) attempt,
+                '${seconds.data}s${limit == null ? '' : ' / ${limit}s'}',
+              ].join(' · '),
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key, this.darkTheme = true, this.onThemeChanged});
 
@@ -106,6 +159,7 @@ class _HomePageState extends State<HomePage> {
   Future<void>? _sniRefresh;
   Timer? _sniTimer;
   String? _masqueSniError;
+  String? _lastProtocol;
   String _lastMasqueSni = '';
   // Gateways and server names that worked on the old network may be blocked on this one.
   bool _newNetwork = false;
@@ -240,6 +294,10 @@ class _HomePageState extends State<HomePage> {
       if (lastSni != null) {
         try {
           _lastMasqueSni = CoreOptions.normalizeMasqueSni(lastSni);
+          _lastProtocol = RegExp(
+            r'^LastProtocol=(.+)$',
+            multiLine: true,
+          ).firstMatch(s)?.group(1);
         } catch (_) {}
       }
     } catch (_) {}
@@ -419,6 +477,7 @@ class _HomePageState extends State<HomePage> {
   Future<bool> _firstPingFailed(
     Cancel ct, {
     bool requireInternet = false,
+    VoidCallback? onSuccess,
   }) async {
     _setDelay('testing');
     try {
@@ -427,6 +486,7 @@ class _HomePageState extends State<HomePage> {
         final ms = await Aether.ping(ct, timeout: const Duration(seconds: 10));
         ct.check();
         if (ms != null) {
+          onSuccess?.call();
           _setDelay('$ms ms');
           return false;
         }
@@ -641,6 +701,12 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _saveRoute(Preset? p, [String? sni]) {
+    _lastProtocol = p?.name;
+    _lastMasqueSni = sni ?? '';
+    _saveSettings();
+  }
+
   void _saveSettings({bool? darkTheme}) => _settings.writeAsStringSync(
     'AutoConnect=${_autoConnect ? 1 : 0}\nPreset=$_preset\nScan=$_scan\n'
     'Theme=${(darkTheme ?? widget.darkTheme) ? 'dark' : 'light'}\n'
@@ -654,7 +720,7 @@ class _HomePageState extends State<HomePage> {
     'AutoOrder=${_order.join(',')}\n'
     'MenuOrder=${_menuOrder.join(',')}\n'
     'Stats=${Aether.formatStats(_stats)}\n'
-    'LastMasqueSni=$_lastMasqueSni\n'
+    'LastProtocol=${_lastProtocol ?? ''}\nLastMasqueSni=$_lastMasqueSni\n'
     'OrderVersion=6\n'
     'TrySeconds=$_trySeconds\n'
     'SplitMode=$_splitMode\nSplitApps=${_splitApps.join(',')}\n'
@@ -676,6 +742,16 @@ class _HomePageState extends State<HomePage> {
   // Auto: try the default presets, fastest past connect first; one that times out or drops is not retried until all others were tried.
   // A chosen preset is retried unless Next protocol is pressed.
   Future<bool> _stopAttempt({Cancel? ct}) async {
+    if (_progress != null) {
+      _setStatus(
+        ct == null
+            ? 'Stopping'
+            : _attemptOffline
+            ? 'Waiting for network'
+            : 'Preparing next attempt',
+        orange,
+      );
+    }
     _connection.transition(ConnectionPhase.stopping);
     _stopTraffic();
     _paused = false;
@@ -708,6 +784,15 @@ class _HomePageState extends State<HomePage> {
     final untried = <Preset>[];
     final triedSnis = <Preset, Set<String>>{};
     var chosen = _preset;
+    var saved = Aether.resumePreset(
+      _lastProtocol,
+      _lastMasqueSni,
+      chosen < 0
+          ? Aether.autoOrder(_connectMs, _order)
+          : [Aether.presets[chosen]],
+      _coreOptions,
+      _sniSuggestions,
+    );
     try {
       if (!File(Aether.exe).existsSync())
         return _logError(
@@ -716,7 +801,7 @@ class _HomePageState extends State<HomePage> {
       // Started now, while the app is in front: Android refuses to start services from the background.
       if (!_vpn) await Aether.keepAlive();
       while (true) {
-        if (untried.isEmpty) {
+        if (saved == null && untried.isEmpty) {
           untried.addAll(
             chosen < 0
                 ? Aether.autoOrder(_connectMs, _order)
@@ -731,20 +816,23 @@ class _HomePageState extends State<HomePage> {
             await ct.delay(2000);
           }
         }
-        final p = untried.removeAt(0);
+        final resuming = saved != null;
+        final p = saved ?? untried.removeAt(0);
+        saved = null; // never consume a slot in the ordinary rotation
         final tried = triedSnis[p] ??= <String>{};
-        final batch = Aether.sniAttempts(
-          p,
-          _coreOptions,
-          _lastMasqueSni,
-          tried,
-          _sniSuggestions,
-        );
-        // The core tries every name of the list in one scan (the first one most), so one run covers the batch.
-        // One null means the core or the user decides.
-        final names = [batch.first == null ? null : batch.join(',')];
-        for (var i = 0; i < names.length; i++) {
-          final sni = names[i];
+        final runs = resuming
+            ? [_lastMasqueSni.isEmpty ? null : _lastMasqueSni]
+            : Aether.sniAttempts(
+                p,
+                _coreOptions,
+                _lastMasqueSni,
+                tried,
+                _sniSuggestions,
+                chosen < 0,
+              );
+        final autoSni = chosen < 0 && runs.first != null;
+        for (var i = 0; i < runs.length; i++) {
+          final sni = runs[i];
           if (!await _stopAttempt(ct: ct)) {
             _connection.transition(
               ConnectionPhase.error,
@@ -757,18 +845,43 @@ class _HomePageState extends State<HomePage> {
           try {
             if (_nextRequested) attempt.cancel();
             attempt.check();
-            if (sni != null) {
+            final seconds = _coreOptions.isConfigured
+                ? _coreOptions.startupSeconds
+                : _trySeconds;
+            final limit = resuming
+                ? Aether.resumeSeconds
+                : autoSni
+                ? Aether.autoSniSeconds(seconds, i)
+                : seconds;
+            if (resuming) {
+              _step('Trying saved route: ${p.name} ${sni ?? ''} (${limit}s).');
+            } else if (sni != null) {
               _step(
-                '${p.name}: trying server names ${sni.replaceAll(',', ', ')}.',
+                '${p.name}: SNI $sni (${i + 1}/${runs.length}, ${limit}s).',
               );
             }
             await _connectAndMonitor(
               p,
-              _trySeconds, // the user's limit, for a picked protocol too
+              limit,
               attempt,
               sni: sni,
+              strictDeadline: resuming || autoSni,
+              attemptLabel: resuming
+                  ? 'Saved route'
+                  : autoSni
+                  ? 'SNI ${i + 1}/${runs.length}'
+                  : null,
             );
-            await attempt.delay(1000);
+            attempt.check();
+            if (resuming && !_attemptConnected && !_attemptOffline) {
+              _saveRoute(null);
+              _droppedPreset = Aether.presets.indexOf(p);
+              _step('Saved route failed. Starting a fresh search.', orange);
+              break;
+            }
+            if (!autoSni || _attemptConnected || _attemptOffline) {
+              await attempt.delay(1000);
+            }
             if (_attemptOffline) {
               _step(
                 '${p.name}: network outage; retrying ${sni == null ? 'this route' : 'these server names'}.',
@@ -778,14 +891,12 @@ class _HomePageState extends State<HomePage> {
                 await attempt.delay(2000);
               }
               attempt.check();
-              i--; // the same name once the network returns
+              i--; // retry the same batch once the network returns
               continue;
             }
             if (!_attemptConnected && sni != null) {
-              tried.addAll(
-                batch.whereType<String>(),
-              ); // the next pass takes the next names
-              _step('${p.name}: none of these server names worked.', orange);
+              tried.addAll(sni.split(','));
+              _step('${p.name}: SNI $sni failed.', orange);
             }
             final retry = _retryPreset;
             if (retry != null) {
@@ -834,6 +945,8 @@ class _HomePageState extends State<HomePage> {
     int startupSeconds,
     Cancel ct, {
     String? sni,
+    required bool strictDeadline,
+    String? attemptLabel,
   }) async {
     ct.check();
     _exitInfo = null;
@@ -851,11 +964,61 @@ class _HomePageState extends State<HomePage> {
     final readyMarker = Aether.readyMarker(p);
     var coreReady = readyMarker == null;
     var dropped = false, datastoreFailed = false;
+    var stage = StartupStage.preparing;
+    var vpnStarting = false;
+    int? torProgress;
+    Stream<int>? elapsed;
+    void report(StartupStage next) {
+      if (!mounted ||
+          ct.isCancelled ||
+          (_progress == null && next != StartupStage.preparing)) {
+        return;
+      }
+      // A proxy can open before the core finishes its tunnel or Tor bootstrap.
+      if (next.index > stage.index) stage = next;
+      final detail = switch (stage) {
+        StartupStage.confirming => null,
+        StartupStage.vpn when vpnStarting => null,
+        _ when !coreReady && torProgress != null && torProgress! < 100 =>
+          'Tor bootstrap: $torProgress%',
+        StartupStage.internet => null,
+        StartupStage.proxy || StartupStage.vpn
+            when sni != null && !masqueValidated =>
+          'Validating tunnel',
+        StartupStage.tunnel || StartupStage.proxy || StartupStage.vpn
+            when !coreReady =>
+          readyMarker == 'psiphon is ready'
+              ? 'Waiting for Psiphon'
+              : 'Waiting for Tor',
+        StartupStage.searching when Aether.presetUsesMasque(p) =>
+          'Finding a gateway',
+        StartupStage.vpn => 'Local proxy ready',
+        _ => null,
+      };
+      setState(
+        () => _progress = ConnectionProgress(
+          key: ValueKey(ct),
+          stage: stage,
+          detail: detail,
+          attempt: attemptLabel,
+          elapsed: elapsed,
+          limit: strictDeadline ? startupSeconds : null,
+        ),
+      );
+    }
+
+    report(stage);
     void coreLog(String line) {
       if (Aether.isDatastoreFailure(line)) datastoreFailed = true;
-      if (!coreReady && line.contains(readyMarker!)) coreReady = true;
+      if (!coreReady && line.contains(readyMarker!)) {
+        coreReady = true;
+        report(stage);
+      }
+      if (line.contains('selected MASQUE gateway'))
+        report(StartupStage.gateway);
       if (!masqueValidated && Aether.masqueTunnelValidated(line)) {
         masqueValidated = true;
+        report(StartupStage.tunnel);
       }
       workingSni = Aether.switchedSni(line) ?? workingSni;
       if (_statusColor == seaGreen && Aether.isTunnelDrop(line)) dropped = true;
@@ -864,8 +1027,9 @@ class _HomePageState extends State<HomePage> {
           mounted &&
           _statusColor == orange &&
           progress != null &&
-          progress != _torProgress) {
-        setState(() => _torProgress = progress);
+          progress != torProgress) {
+        torProgress = progress;
+        report(stage);
         _step('Tor bootstrap: $progress%');
       }
       final error = Aether.coreError(line);
@@ -908,6 +1072,7 @@ class _HomePageState extends State<HomePage> {
 
     ct.check();
     _connection.transition(ConnectionPhase.startingCore);
+    report(StartupStage.starting);
     // Remembered gateways failed twice in a row or dropped here: scan for a new one instead of retrying them.
     final presetIndex = Aether.presets.indexOf(p);
     final freshScan =
@@ -932,68 +1097,104 @@ class _HomePageState extends State<HomePage> {
         );
       }
       _addStep('${p.name}: core start failed.', red);
+      _setStatus('Preparing next attempt', orange);
       return;
     }
     _step('Core started, waiting for local proxy...');
     _connection.transition(ConnectionPhase.waitingForProxy);
 
-    // Never establish the VPN before the owned local proxy is accepting.
-    var proxyReady = false;
-    var vpnStarted = false;
-    for (var i = 0; i < 25; i++) {
-      ct.check();
-      if (await Aether.portOpen()) {
-        proxyReady = true;
-        break;
-      }
-      await ct.delay(200);
-    }
-    ct.check();
-    if (_vpn && proxyReady) {
-      _connection.transition(ConnectionPhase.startingVpn);
-      if (await Aether.vpnActive()) {
-        vpnStarted = true;
-        _vpnStartedBySession = true;
-      } else {
-        vpnStarted = await _startVpn();
-        if (vpnStarted) _vpnStartedBySession = true;
-      }
-    }
-
+    final clock = Stopwatch()..start();
+    elapsed = Stream.periodic(
+      const Duration(seconds: 1),
+      (_) => clock.elapsed.inSeconds,
+    );
+    report(StartupStage.searching);
     final took = Stopwatch()..start();
     final realDelayTest = _realDelayTest;
-    _connection.transition(
-      proxyReady
-          ? ConnectionPhase.testingConnectivity
-          : ConnectionPhase.waitingForProxy,
-    );
-    final trySecs = _coreOptions.isConfigured
-        ? _coreOptions.startupSeconds
-        : startupSeconds;
-    var (connected, ms) = await Aether.waitConnected(
-      proc,
-      trySecs,
-      ct,
-      _step,
-      realDelayTest,
-      () => coreReady,
-      // The whole try time: one run scans every listed name, which can take longer than one name did.
-      sni == null || sni.isEmpty ? null : trySecs,
-      () => masqueValidated,
-      sni == null || sni.isEmpty
-          ? null
-          : () => _firstPingFailed(ct, requireInternet: true),
-    );
+    final probeBeforeConnect = sni != null || strictDeadline;
+    var vpnStarted = false;
+    Future<(bool, int?)> start(Cancel startup) async {
+      // Never establish the VPN before the owned local proxy is accepting.
+      var proxyReady = false;
+      for (var i = 0; !proc.exited && (strictDeadline || i < 25); i++) {
+        startup.check();
+        if (await Aether.portOpen()) {
+          proxyReady = true;
+          break;
+        }
+        await startup.delay(200);
+      }
+      startup.check();
+      if (proc.exited) return (false, null);
+      if (proxyReady) report(StartupStage.proxy);
+      if (_vpn && proxyReady) {
+        vpnStarting = true;
+        report(StartupStage.vpn);
+        _connection.transition(ConnectionPhase.startingVpn);
+        final active = await Aether.vpnActive();
+        startup.check();
+        vpnStarted = active || await _startVpn();
+        startup.check();
+        if (vpnStarted) _vpnStartedBySession = true;
+        vpnStarting = false;
+        report(stage);
+      }
+      _connection.transition(
+        proxyReady
+            ? ConnectionPhase.testingConnectivity
+            : ConnectionPhase.waitingForProxy,
+      );
+      if (!strictDeadline) took.reset();
+      return Aether.waitConnected(
+        proc,
+        startupSeconds,
+        startup,
+        _step,
+        realDelayTest,
+        () => coreReady,
+        sni == null ? null : startupSeconds,
+        () => masqueValidated,
+        probeBeforeConnect
+            ? () => _firstPingFailed(startup, requireInternet: true)
+            : null,
+        report,
+      );
+    }
+
+    var (connected, ms) = strictDeadline
+        ? await Aether.autoSniStartup(
+            ct,
+            Duration(seconds: startupSeconds),
+            start,
+          )
+        : await start(ct);
     session.check();
     ct.check();
     final tookMs = took.elapsedMilliseconds;
+    if (connected && _vpn) {
+      report(StartupStage.confirming);
+      final owned = vpnStarted && await Aether.vpnActive();
+      ct.check();
+      if (!owned) {
+        _logError(
+          'VPN did not establish; stopping to avoid an unprotected session.',
+        );
+        _addStep('VPN did not establish; connection stopped.', red);
+        _connection.transition(
+          ConnectionPhase.error,
+          message: 'Android did not confirm ownership of the VPN tunnel.',
+          reconnectAvailable: true,
+        );
+        await _stopAttempt(ct: ct);
+        return;
+      }
+    }
     final stat = _stats.putIfAbsent(
       Aether.presets.indexOf(p),
       () => ProtocolStat(),
     );
     final msBefore = _connectMs[presetIndex] ?? 0;
     if (connected) {
-      _attemptConnected = true;
       unawaited(_refreshSniFeed(connected: true));
       stat.recordOk(tookMs);
       _rankAfterTry(presetIndex, tookMs);
@@ -1010,12 +1211,12 @@ class _HomePageState extends State<HomePage> {
       // Keep the core's own message: it says why, this line only says what happened.
       coreFailed ? _log(failure) : _logError(failure);
       _addStep(failure, red);
-      // A locked or corrupt Psiphon datastore: try the same route again with a fresh data folder.
+      // Auto SNI already has its own retry; don't enqueue a third attempt.
       if (datastoreFailed && Aether.psiphonSlot < 3) {
         Aether.psiphonSlot++;
-        _retryPreset = p;
+        if (!strictDeadline) _retryPreset = p;
         _log(
-          '${p.name}: Psiphon datastore failed; retrying with a fresh data folder.',
+          '${p.name}: Psiphon datastore failed; next try uses a fresh data folder.',
         );
       }
       await _stopAttempt(ct: ct);
@@ -1032,7 +1233,7 @@ class _HomePageState extends State<HomePage> {
     _step(
       realDelayTest
           ? 'Connected via ${p.name} in ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)}s, delay $ms ms.'
-          : 'Connected via ${p.name} in ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)}s; local proxy ready${sni == null ? ', internet not tested' : ''}.',
+          : 'Connected via ${p.name} in ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)}s; local proxy ready${probeBeforeConnect ? '' : ', internet not tested'}.',
       seaGreen,
     );
     _step(
@@ -1045,36 +1246,29 @@ class _HomePageState extends State<HomePage> {
         'Proxy only: HTTP 127.0.0.1:${Aether.httpPort}, SOCKS5 127.0.0.1:${Aether.socksPort}.',
         seaGreen,
       );
-    } else if (vpnStarted && await Aether.vpnActive()) {
-      _step('VPN on: all apps go through aether.', seaGreen);
     } else {
-      _logError(
-        'VPN did not establish; stopping to avoid an unprotected session.',
-      );
-      _addStep('VPN did not establish; connection stopped.', red);
-      _connection.transition(
-        ConnectionPhase.error,
-        message: 'Android did not confirm ownership of the VPN tunnel.',
-        reconnectAvailable: true,
-      );
-      await _stopAttempt(ct: ct);
-      return;
+      _step('VPN on: all apps go through aether.', seaGreen);
     }
+    ct.check();
+    _attemptConnected = true;
     if (_vpn) _startTraffic();
     if (workingSni case final name?) {
       _step('${p.name}: server name $name connected.', seaGreen);
-      if (name != _lastMasqueSni) {
-        _lastMasqueSni = name;
-        _saveSettings();
-      }
     }
+    void rememberRoute() => _saveRoute(p, sni == null ? null : workingSni);
+    if (probeBeforeConnect || realDelayTest) rememberRoute();
     final slow = Aether.isSlowRoute(p);
     final probeTimeout = Duration(seconds: slow ? 15 : 3);
     var noInternet = false;
     if (!realDelayTest) {
       // One check right after connecting: an open local proxy alone does not prove the tunnel works.
-      if (sni == null) {
-        unawaited(_firstPingFailed(ct).then((failed) => noInternet = failed));
+      if (!probeBeforeConnect) {
+        unawaited(
+          _firstPingFailed(
+            ct,
+            onSuccess: rememberRoute,
+          ).then((failed) => noInternet = failed),
+        );
       }
       while (!proc.exited) {
         await ct.delay(1000);
@@ -1143,8 +1337,7 @@ class _HomePageState extends State<HomePage> {
       if (restart == 'network') {
         _lastReason = 'The network changed';
         _newNetwork = true;
-        _lastMasqueSni = '';
-        _saveSettings();
+        _saveRoute(null);
         _log('New network: saved gateway and server name cleared.');
       }
       _log('${p.name}: $why; reconnecting with a fresh scan.');
@@ -1469,7 +1662,7 @@ class _HomePageState extends State<HomePage> {
       tip,
     );
     _log(
-      '3. Auto rotates the default protocols ($_trySeconds s each), or your own order from Settings > Auto order. Psiphon may need a longer try time.',
+      '3. Auto retries the last working route for 15s. A fresh search starts with MASQUE HTTP/2 → Psiphon and MASQUE-in-MASQUE → Psiphon if enabled. Automatic SNI: up to five names per batch, 15s for the first batch and 20s for the second. Other protocols: $_trySeconds s each.',
       tip,
     );
   }
@@ -1524,12 +1717,12 @@ class _HomePageState extends State<HomePage> {
     if (mounted) await _checkUpdates(interactive: false);
   }
 
-  int? _torProgress;
+  ConnectionProgress? _progress;
 
   void _setStatus(String text, Color color) {
     if (mounted)
       setState(() {
-        _torProgress = null;
+        _progress = null;
         _status = text;
         _statusColor = color;
       });
@@ -1680,27 +1873,12 @@ class _HomePageState extends State<HomePage> {
                   const SizedBox(height: 10),
                   Center(child: _routeLine()),
                   if (busy && _statusColor != seaGreen) ...[
+                    if (_progress case final progress?) ...[
+                      const SizedBox(height: 12),
+                      progress,
+                    ],
                     const SizedBox(height: 12),
                     Center(child: _nextButton()),
-                  ],
-                  if (_statusColor == orange &&
-                      (_route?.toLowerCase().contains('tor') ?? false)) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      _torProgress == null
-                          ? 'Tor: waiting for bootstrap progress…'
-                          : 'Tor reaching the network: $_torProgress%',
-                    ),
-                    const SizedBox(height: 6),
-                    LinearProgressIndicator(
-                      key: const Key('torBootstrapProgress'),
-                      value: _torProgress == null ? null : _torProgress! / 100,
-                      semanticsLabel: 'Tor bootstrap',
-                      semanticsValue: _torProgress == null
-                          ? 'Waiting'
-                          : '$_torProgress%',
-                      minHeight: 6,
-                    ),
                   ],
                   if (_lastReason != null && _statusColor != seaGreen) ...[
                     const SizedBox(height: 8),
@@ -2036,7 +2214,7 @@ class _HomePageState extends State<HomePage> {
       ];
       _preset = -1;
     });
-    _saveSettings();
+    _saveRoute(null);
     await _connect();
   }
 
@@ -2774,7 +2952,9 @@ class _HomePageState extends State<HomePage> {
           key: const Key('autoMasqueSniSwitch'),
           contentPadding: EdgeInsets.zero,
           title: const Text('Automatic SNI'),
-          subtitle: const Text('Up to 5 names per MASQUE protocol.'),
+          subtitle: const Text(
+            'Auto tries up to five random names together per MASQUE protocol (15s), then retries with a second batch (20s). Manual mode uses one batch.',
+          ),
           value: _coreOptions.autoMasqueSni,
           onChanged: busy ? null : _setAutoMasqueSni,
         ),

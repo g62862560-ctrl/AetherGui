@@ -25,6 +25,22 @@ class Preset {
   String get label => manualOnly ? '$name (manual)' : name;
 }
 
+// Milestones within one attempt, not a time estimate. Some routes skip stages.
+enum StartupStage {
+  preparing('Preparing local ports'),
+  starting('Starting core'),
+  searching('Opening tunnel'),
+  gateway('Gateway found, opening tunnel'),
+  tunnel('Tunnel ready, waiting for proxy'),
+  proxy('Local proxy ready'),
+  vpn('Starting Android VPN'),
+  internet('Testing internet access'),
+  confirming('Confirming Android VPN');
+
+  const StartupStage(this.label);
+  final String label;
+}
+
 typedef Log = void Function(String);
 typedef ExitSink = void Function(ExitInfo exit);
 
@@ -547,13 +563,19 @@ class Aether {
         final ms => ms,
       };
 
-  // A saved order (kept current by rerank, editable by the user) is used as is. Otherwise the preferred
+  // Start with the two enabled MASQUE → Psiphon routes, keeping the rest of the saved order. Otherwise the preferred
   // Psiphon routes come first, then from past connects (preset index -> ms to connect, negative = failures in a row):
   // fastest first, then never tried (WireGuard first), then failed; other ties shuffled (List.sort is not
   // stable, so ties use the shuffle position).
   static List<Preset> autoOrder(Map<int, int> connectMs, [List<int>? saved]) {
-    if (saved != null && saved.isNotEmpty)
-      return [for (final i in saved) presets[i]];
+    if (saved != null && saved.isNotEmpty) {
+      final order = [for (final i in saved) presets[i]];
+      return [
+        for (final name in _preferredAutoPresets.take(2))
+          ...order.where((p) => p.name == name),
+        ...order.where((p) => _preferredPriority(p.name) >= 2),
+      ];
+    }
     int key(int i) => _speedKey(connectMs, i);
     final shuffled = [
       for (final (i, p) in presets.indexed)
@@ -841,17 +863,85 @@ class Aether {
         ].contains(a),
       );
 
+  static const resumeSeconds = 15;
+
+  static Preset? resumePreset(
+    String? name,
+    String sni,
+    Iterable<Preset> enabled,
+    CoreOptions options,
+    List<String>? suggestions,
+  ) {
+    final p = enabled.where((p) => p.name == name).firstOrNull;
+    if (p == null) return null;
+    if (!presetUsesMasque(p) ||
+        options.hasMasqueSniOverride ||
+        !options.autoMasqueSni) {
+      return sni.isEmpty ? p : null;
+    }
+    final personal = CoreOptions.normalizeMasqueSni(options.masqueSni);
+    final published = suggestions ?? CoreOptions.masqueSniSuggestions;
+    if (sni.isEmpty) return personal.isEmpty && published.isEmpty ? p : null;
+    return personal.split(',').contains(sni) || published.contains(sni)
+        ? p
+        : null;
+  }
+
+  static int autoSniSeconds(int seconds, int attempt) =>
+      min(seconds, attempt == 0 ? 15 : 20);
+
+  // Bound proxy/VPN startup and the internet probe, not the connected session.
+  static Future<(bool, int?)> autoSniStartup(
+    Cancel attempt,
+    Duration limit,
+    Future<(bool, int?)> Function(Cancel) start,
+  ) async {
+    attempt.check();
+    final startup = Cancel(attempt);
+    try {
+      final result = await Future.any<(bool, int?)>([
+        start(startup),
+        attempt._done.future.then((_) => throw Cancelled()),
+      ]).timeout(limit, onTimeout: () => (false, null));
+      attempt.check();
+      return result;
+    } finally {
+      startup.cancel();
+    }
+  }
+
   static List<String?> sniAttempts(
     Preset p,
     CoreOptions options, [
     String? lastGood,
     Set<String>? tried,
     List<String>? suggestions,
+    bool auto = true,
   ]) {
     if (!options.autoMasqueSni ||
         options.hasMasqueSniOverride ||
         !presetUsesMasque(p)) {
       return [null];
+    }
+    if (auto) {
+      // Personal and published names have equal priority, including the last good one.
+      final pool = <String>{
+        ...CoreOptions.normalizeMasqueSni(options.masqueSni).split(','),
+        ...suggestions ?? CoreOptions.masqueSniSuggestions,
+      }.where((n) => n.isNotEmpty).toList()..shuffle();
+      if (pool.isEmpty) return [null];
+      final ordered = pool
+          .where((n) => tried?.contains(n) != true)
+          .take(10)
+          .toList();
+      if (ordered.length < 10 && tried != null && tried.isNotEmpty) {
+        ordered.addAll(pool.where(tried.contains).take(10 - ordered.length));
+        tried.clear();
+      }
+      // One comma-separated list per core scan. Rotate the lead even for short feeds.
+      final offset = ordered.length > 5 ? 5 : 1;
+      final second = ordered.skip(offset).followedBy(ordered.take(offset));
+      return [ordered.take(5).join(','), second.take(5).join(',')];
     }
     var names = sniCandidates(
       lastGood: lastGood,
@@ -867,7 +957,7 @@ class Aether {
         suggestions: suggestions,
       );
     }
-    return names.isEmpty ? [null] : names.take(5).toList();
+    return [names.isEmpty ? null : names.take(5).join(',')];
   }
 
   // Last known working name first, then custom names, then a shuffled suggestion list.
@@ -1121,28 +1211,30 @@ class Aether {
     int? validationTimeoutSecs,
     bool Function()? validated,
     Future<bool> Function()? firstPingFailed,
+    void Function(StartupStage)? progress,
   ]) async {
     final sw = Stopwatch()..start();
     int? upAt;
     var reportAt = 15000;
     while (!proc.exited) {
       if (upAt == null && await _portOpen()) {
+        ct.check();
         upAt = sw.elapsedMilliseconds;
-        step?.call(
-          realDelayTest
-              ? 'Local proxy ready, testing internet...'
-              : 'Local proxy ready; internet test disabled.',
-        );
+        progress?.call(StartupStage.proxy);
+        step?.call('Local proxy ready.');
       }
       final tunnelValidated =
           validationTimeoutSecs == null || validated?.call() == true;
       if (upAt != null && tunnelValidated && !realDelayTest) {
         if (isReady?.call() ?? true) {
+          if (firstPingFailed != null) progress?.call(StartupStage.internet);
           final failed = firstPingFailed != null && await firstPingFailed();
           ct.check();
           return (!failed && !proc.exited, null);
         }
       } else if (upAt != null && tunnelValidated) {
+        progress?.call(StartupStage.internet);
+        progress = null; // retries are still the same stage
         final ms = await ping(ct);
         if (ms != null) return (true, ms);
       }

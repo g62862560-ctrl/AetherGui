@@ -74,6 +74,7 @@ partial class Form1
     private CheckBox chkTheme = null!;
     private ToolStripMenuItem chkPsiphon = null!;
     private ProgressBar prgConnecting = null!;
+    private Label lblStage = null!;
     private TableLayoutPanel shell = null!, controlLayout = null!, logPanel = null!;
     private Panel connectionCard = null!;
     private MenuStrip menu = null!;
@@ -188,9 +189,14 @@ partial class Form1
         statusBar.Items.Add(lnkGitHub);
         prgConnecting = new ProgressBar
         {
-            Style = SystemInformation.UIEffectsEnabled ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous,
-            Value = 100, MarqueeAnimationSpeed = 30, Dock = DockStyle.Top, Height = 6, Visible = false,
-            Margin = new Padding(0, 4, 0, 0)
+            Style = ProgressBarStyle.Continuous, Maximum = (int)ConnectionStage.Connected,
+            MarqueeAnimationSpeed = 30, Dock = DockStyle.Top, Height = 8, Visible = false,
+            Margin = new Padding(0, 5, 0, 0)
+        };
+        lblStage = new Label
+        {
+            AutoSize = true, Dock = DockStyle.Top, Visible = false, Margin = new Padding(0, 4, 0, 0),
+            AccessibleRole = AccessibleRole.StatusBar, UseMnemonic = false
         };
 
         lblProtocol = new Label { Text = "Protocol", AutoSize = true, Margin = new Padding(0, 8, 0, 2) };
@@ -281,7 +287,7 @@ partial class Form1
         controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         var connection = Section(controlLayout, "Connection");
         status.Controls.Add(exitPanel, 1, 0);
-        connection.Controls.AddRange([status, prgConnecting, actionRow, statCards, lblLastReason]);
+        connection.Controls.AddRange([status, prgConnecting, lblStage, actionRow, statCards, lblLastReason]);
 
         var settings = Section(controlLayout, "Connection Settings", 2);
         AddSetting(settings, lblProtocol, cboProtocol);

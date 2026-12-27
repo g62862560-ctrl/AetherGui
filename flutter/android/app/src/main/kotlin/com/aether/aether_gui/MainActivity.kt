@@ -276,6 +276,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun beginVpnStop(result: MethodChannel.Result, action: String = AetherVpn.STOP) {
+        // A late consent result must not start the VPN for an expired SNI attempt.
+        pendingConsent?.second?.success(false)
+        pendingConsent = null
+        completePendingStart(false)
         pendingStop?.success(false)
         pendingStop = result
         if (!dispatchService(Intent(this, AetherVpn::class.java).setAction(action))) {

@@ -104,6 +104,16 @@ void main() {
     expect(Aether.nextConnectMs(twice, 3000), 3000);
   });
 
+  test('the two enabled MASQUE Psiphon routes lead even after reranking', () {
+    final h2 = index('MASQUE HTTP/2 → Psiphon');
+    final mim = index('MASQUE-in-MASQUE → Psiphon');
+    final wg = index('WireGuard');
+    final mq = index('MASQUE');
+    expect(Aether.autoOrder({}, [wg, mim, mq, h2]), [
+      for (final i in [h2, mim, wg, mq]) Aether.presets[i],
+    ]);
+  });
+
   test('a saved order is used as is; junk dropped', () {
     final saved = Aether.parseOrder(
       '${index('Tor alone')},x,${index('MASQUE')},${index('Tor alone')},999,-1',

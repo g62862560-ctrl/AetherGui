@@ -9,6 +9,44 @@ import 'package:aether_gui/aether.dart';
 import 'package:aether_gui/main.dart';
 
 void main() {
+  testWidgets('time advances but only a real stage moves the connection bar', (
+    tester,
+  ) async {
+    final elapsed = Stream<int>.periodic(
+      const Duration(seconds: 1),
+      (i) => i + 1,
+    );
+    Future<void> show(StartupStage stage) => tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 240,
+            child: ConnectionProgress(
+              stage: stage,
+              attempt: 'SNI 2/2',
+              elapsed: elapsed,
+              limit: 20,
+            ),
+          ),
+        ),
+      ),
+    );
+    double value() => tester
+        .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator))
+        .value!;
+    await show(StartupStage.proxy);
+    final proxy = value();
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.textContaining('SNI 2/2'), findsOneWidget);
+    expect(find.textContaining('3s / 20s'), findsOneWidget);
+    expect(value(), proxy);
+    await show(StartupStage.internet);
+    expect(find.text('Testing internet access'), findsOneWidget);
+    expect(value(), greaterThan(proxy));
+    expect(value(), lessThan(1));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('bundled release notes appear once after an upgrade', (
     tester,
   ) async {

@@ -5,7 +5,7 @@ sealed class CoreSettingsForm : Form
     public CoreOptions Options { get; private set; }
     private readonly ComboBox _psiphonRegion = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Top, AccessibleName = "Psiphon server country", DisplayMember = nameof(Psiphon.Country.Label) };
     private readonly ComboBox _masqueSni = new() { DropDownStyle = ComboBoxStyle.DropDown, Dock = DockStyle.Top, AccessibleName = "MASQUE server name (SNI)" };
-    private readonly CheckBox _autoMasqueSni = new() { Text = "Auto random SNI (last working first, then random)", AutoSize = true };
+    private readonly CheckBox _autoMasqueSni = new() { Text = "Auto random SNI", AutoSize = true };
     private readonly TextBox _arguments = Editor();
     private readonly TextBox _environment = Editor();
     private readonly NumericUpDown _timeout = new() { Minimum = 30, Maximum = 3600, Width = 120 };
@@ -161,7 +161,7 @@ sealed class CoreSettingsForm : Form
         masqueLayout.Controls.Add(_autoMasqueSni);
         masqueLayout.Controls.Add(new Label { AutoSize = true, Dock = DockStyle.Top, Text =
             "Enter domains separated by commas, or leave blank for automatic choices.\n\n" +
-            "Auto tests up to five names per MASQUE protocol on each pass. Expert SNI overrides take precedence." });
+            "Auto tries up to five random names together per MASQUE protocol (15s), then retries with a second batch (20s). Manual mode uses one batch. Expert SNI overrides take precedence." });
         masqueTab.Controls.Add(masqueLayout);
         // Under the tabs, so the one Save also saves the Auto order tab.
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom, Padding = new Padding(6) };

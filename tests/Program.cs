@@ -76,6 +76,17 @@ static class Checks
         Check(attempts.SequenceEqual(new[] { 2, 0, 1, 2 }) && !connection.IsRunning,
             "Auto follows saved order and tries the entire list before restarting");
 
+        attempts.Clear();
+        connection.RunAsync(-1, (p, _) =>
+        {
+            attempts.Add(Array.IndexOf(Aether.Presets, p));
+            connection.Disconnect();
+            return Task.CompletedTask;
+        }, _ => Task.FromResult(true), () => savedOrder.Select(i => Aether.Presets[i]), _ => { },
+            resume: _ => { attempts.Add(1); return Task.CompletedTask; })
+            .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Check(attempts.SequenceEqual([1, 2]), "Try the saved route once before starting at the head of Auto");
+
         CancellationToken sessionToken = default;
         connection.RunAsync(0, (_, _) => throw new InvalidOperationException("Preparation failed"),
             ct => { sessionToken = ct; return Task.FromResult(false); }, () => [], _ => { })
@@ -304,27 +315,52 @@ static class Checks
         {
             var names = Aether.SniAttempts(preset, masqueOptions, "last.example");
             if (Aether.UsesMasque(preset))
-                Check(names[0] == "last.example" && names[1] == "chatgpt.com" && names.Count == 5
-                    && names.Distinct().Count() == names.Count,
-                    preset.Name + " gets at most five SNI attempts");
+            {
+                Check(names.Count == 2 && names.All(n => n?.Split(',').Length == 5)
+                    && names.SelectMany(n => n!.Split(',')).Distinct().Count() == 10,
+                    preset.Name + " gets two Auto scans of five different names each");
+                foreach (var batch in names)
+                {
+                    var args = Aether.CreateStartInfo(preset, masqueOptions, masqueSniOverride: batch).ArgumentList;
+                    Check(args.Count(a => a == "--masque-sni") == 1 && args[args.IndexOf("--masque-sni") + 1] == batch,
+                        "The whole SNI batch reaches one core run");
+                }
+            }
             else Check(names.SequenceEqual([null]), preset.Name + " no rotation");
             Check(Aether.SniAttempts(preset, envSni, "last.example").SequenceEqual([null])
                 && Aether.SniAttempts(preset, new CoreOptions { AutoMasqueSni = false, MasqueSni = "chatgpt.com" }, "last.example").SequenceEqual([null]),
                 preset.Name + " manual and expert settings disable SNI rotation");
         }
         var rotationPreset = Aether.Presets.First(Aether.UsesMasque);
+        var wg = Aether.Presets.Single(p => p.Name == "WireGuard");
+        Check(Aether.ResumePreset(rotationPreset.Name, "ok.example", [wg, rotationPreset], new(), ["ok.example"]) == rotationPreset
+            && Aether.ResumePreset(wg.Name, "", [wg], new(), []) == wg && Aether.ResumeSeconds == 15,
+            "Resume a working enabled route, including routes without SNI, for 15 seconds");
+        Check(Aether.ResumePreset(rotationPreset.Name, "ok.example", [wg], new(), ["ok.example"]) is null
+            && Aether.ResumePreset(rotationPreset.Name, "ok.example", [rotationPreset], new(), []) is null
+            && Aether.ResumePreset(rotationPreset.Name, "ok.example", [rotationPreset], envSni, ["ok.example"]) is null,
+            "Never resume removed routes, removed names or names superseded by expert settings");
         var manySnis = new CoreOptions { MasqueSni = "one.example,two.example,three.example,four.example,five.example,six.example,seven.example" };
         var triedSnis = new HashSet<string>();
         var pool = Aether.SniCandidates("last.example", manySnis.MasqueSni).ToHashSet();
-        var firstBatch = Aether.SniAttempts(rotationPreset, manySnis, "last.example", triedSnis);
-        Check(firstBatch.SequenceEqual(["last.example", "one.example", "two.example", "three.example", "four.example"]), "First batch respects SNI priority");
+        var remaining = new HashSet<string> { "one.example", "two.example" };
+        var pair = Aether.SniAttempts(rotationPreset, new(), "one.example", remaining, ["one.example", "two.example", "three.example"]);
+        Check(pair.Count == 2 && pair[0]!.StartsWith("three.example,") && !pair[1]!.StartsWith("three.example,")
+            && pair.All(b => b!.Split(',').Distinct().Count() == 3) && remaining.Count == 0,
+            "Short pools use every name once per scan, with an untried name first and a different second lead");
+        Check(Aether.SniAttempts(rotationPreset, new(), suggestions: ["only.example"]).SequenceEqual(["only.example", "only.example"]),
+            "A single available name still gets two tries");
+        Check(Aether.AutoSniSeconds(300, 0) == 15 && Aether.AutoSniSeconds(300, 1) == 20 && Aether.AutoSniSeconds(10, 0) == 10,
+            "Auto SNI caps the first run at 15s and the second at 20s");
+        var firstBatch = Aether.SniAttempts(rotationPreset, manySnis, "last.example", triedSnis, auto: false);
+        Check(firstBatch.Single() == "last.example,one.example,two.example,three.example,four.example", "Manual protocol passes one batch in priority order");
         while (triedSnis.Count < pool.Count)
         {
-            var batch = Aether.SniAttempts(rotationPreset, manySnis, "last.example", triedSnis);
-            Check(batch.Count is > 0 and <= 5 && batch.All(n => n is not null && !triedSnis.Contains(n)), "SNI batches do not repeat before exhaustion");
-            foreach (var name in batch) triedSnis.Add(name!);
+            var batch = Aether.SniAttempts(rotationPreset, manySnis, "last.example", triedSnis, auto: false).Single()!.Split(',');
+            Check(batch.Length is > 0 and <= 5 && !batch.Any(triedSnis.Contains), "SNI batches do not repeat before exhaustion");
+            triedSnis.UnionWith(batch);
         }
-        Check(Aether.SniAttempts(rotationPreset, manySnis, "last.example", triedSnis)[0] == "last.example", "SNI rotation restarts after exhaustion");
+        Check(Aether.SniAttempts(rotationPreset, manySnis, "last.example", triedSnis, auto: false).SequenceEqual(firstBatch), "SNI rotation restarts after exhaustion");
         Check(Aether.MasqueTunnelValidated("[h2] tunnel validated (end-to-end data confirmed); exposing socks5")
             && Aether.MasqueTunnelValidated("[+] masque tunnel validated (end-to-end data confirmed); exposing socks5")
             && !Aether.MasqueTunnelValidated("[+] [?8] wireguard tunnel validated (end-to-end data confirmed)")
@@ -391,6 +427,9 @@ static class Checks
             Check(Aether.AutoOrder(new Dictionary<int, int> { [Index("WireGuard")] = -1 })[0].Name != "WireGuard",
                 "Failed WireGuard does not keep default priority");
             var past = new Dictionary<int, int> { [Index("WireGuard")] = 9000, [Index("MASQUE")] = 3000, [Index("MASQUE-in-MASQUE")] = -1 };
+            var reordered = Aether.AutoOrder(past, [Index("WireGuard"), Index(preferred[1]), Index("MASQUE"), Index(preferred[0])]);
+            Check(reordered.Select(p => p.Name).SequenceEqual([preferred[0], preferred[1], "WireGuard", "MASQUE"]),
+                "Both enabled MASQUE Psiphon routes lead Auto even after reranking");
             var order = Aether.AutoOrder(past).Select(p => p.Name).ToList();
             Check(order.Take(preferred.Length).SequenceEqual(preferred)
                 && order.Count == Aether.AutoPresets.Length, "Past connect times do not change the fresh default order");
@@ -452,8 +491,10 @@ static class Checks
                 var result = Aether.WaitConnectedAsync(proc, 1, stop.Token, realDelayTest: false).GetAwaiter().GetResult();
                 Check(result.Connected && result.DelayMs is null, "Disabled real delay test only requires the local proxy");
                 using var validationStop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var stages = new List<ConnectionStage>();
                 var unvalidated = Aether.WaitConnectedAsync(proc, 30, validationStop.Token, realDelayTest: false,
-                    isReady: () => true, validationTimeoutMs: 100, validated: () => false).GetAwaiter().GetResult();
+                    isReady: () => true, validationTimeoutMs: 100, validated: () => false, progress: stages.Add).GetAwaiter().GetResult();
+                Check(stages.SequenceEqual([ConnectionStage.Proxy]), "Open port alone does not claim internet testing or success");
                 Check(!unvalidated.Connected && !validationStop.IsCancellationRequested,
                     "An open proxy and ready marker cannot bypass MASQUE validation");
                 var validated = Aether.WaitConnectedAsync(proc, 30, validationStop.Token, realDelayTest: false,
@@ -463,10 +504,16 @@ static class Checks
                     isReady: () => true, validationTimeoutMs: 100, validated: () => true,
                     firstPingFailed: _ => Task.FromResult(true)).GetAwaiter().GetResult();
                 Check(!noInternet.Connected, "MASQUE first connectivity probe failure rejects the SNI");
+                stages.Clear();
                 var goodInternet = Aether.WaitConnectedAsync(proc, 30, validationStop.Token, realDelayTest: false,
                     isReady: () => true, validationTimeoutMs: 100, validated: () => true,
-                    firstPingFailed: _ => Task.FromResult(false)).GetAwaiter().GetResult();
+                    firstPingFailed: _ => Task.FromResult(false), progress: stages.Add).GetAwaiter().GetResult();
+                Check(stages.SequenceEqual([ConnectionStage.Proxy, ConnectionStage.Internet]), "Proxy and actual internet test report separate stages");
                 Check(goodInternet.Connected, "A passing initial connectivity probe accepts the SNI");
+                using var session = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                var late = Aether.WaitConnectedAsync(proc, 1, session.Token, validated: () => true, validationTimeoutMs: 1000,
+                    firstPingFailed: async token => { await Task.Delay(2500, token); return false; }, autoSni: true).GetAwaiter().GetResult();
+                Check(!late.Connected && !session.IsCancellationRequested, "An Auto SNI deadline stops even a running probe, not the session");
             }
             finally { listener.Stop(); }
         }
@@ -557,6 +604,9 @@ static class Checks
             for (var p = c.Parent; p is not null and not Form; p = p.Parent) r.Offset(p.Location);
             return r;
         }
+        Check(Form1.RestoredSize(new Size(810, 600), 96, 144, new Size(1600, 900)) == new Size(1215, 900)
+            && Form1.RestoredSize(new Size(1800, 900), 96, 96, new Size(1280, 720)) == new Size(1280, 720),
+            "Restored window scales with DPI and fits the current work area");
         foreach (var scale in new[] { 1f, 1.25f, 1.5f, 2f })
         {
             using var main = new Form1();

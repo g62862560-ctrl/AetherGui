@@ -158,14 +158,53 @@ void main() {
     );
   });
 
-  test('each MASQUE route gets at most five candidates unless overridden', () {
+  test('resume the last enabled route once with its current SNI', () {
+    final p = Aether.presets.firstWhere(Aether.presetUsesMasque);
+    final wg = Aether.presets.firstWhere((p) => p.name == 'WireGuard');
+    const options = CoreOptions();
+    const names = ['ok.example'];
+    expect(Aether.resumeSeconds, 15);
+    expect(
+      Aether.resumePreset(p.name, names.first, [wg, p], options, names),
+      p,
+    );
+    expect(Aether.resumePreset(wg.name, '', [wg], options, []), wg);
+    expect(
+      Aether.resumePreset(p.name, names.first, [wg], options, names),
+      isNull,
+    );
+    expect(Aether.resumePreset(p.name, names.first, [p], options, []), isNull);
+    expect(
+      Aether.resumePreset(
+        p.name,
+        names.first,
+        [p],
+        const CoreOptions(environment: {'AETHER_MASQUE_SNI': ''}),
+        names,
+      ),
+      isNull,
+    );
+  });
+
+  test('each Auto MASQUE route gets two five-name scans unless overridden', () {
+    Aether.lyrebird = '/native/liblyrebird.so';
+    Aether.psiphon = '/native/libpsiphon.so';
     const options = CoreOptions(masqueSni: 'one.example,two.example');
     for (final preset in Aether.presets) {
       final names = Aether.sniAttempts(preset, options, 'last.example');
       if (Aether.presetUsesMasque(preset)) {
-        expect(names.take(3), ['last.example', 'one.example', 'two.example']);
-        expect(names, hasLength(5));
-        expect(names.toSet().length, names.length);
+        expect(names, hasLength(2));
+        expect(names.expand((n) => n!.split(',')).toSet(), hasLength(10));
+        for (final batch in names) {
+          expect(batch!.split(','), hasLength(5));
+          final args = Aether.launchArguments(
+            preset,
+            options,
+            masqueSniOverride: batch,
+          );
+          expect(args.where((a) => a == '--masque-sni'), hasLength(1));
+          expect(args[args.indexOf('--masque-sni') + 1], batch);
+        }
       } else {
         expect(names, [null]);
       }
@@ -179,41 +218,118 @@ void main() {
     }
   });
 
-  test(
-    'SNI batches cap at five and avoid repeats until the pool is exhausted',
-    () {
-      const options = CoreOptions(
-        masqueSni:
-            'one.example,two.example,three.example,four.example,five.example,six.example,seven.example',
-      );
-      final preset = Aether.presets.firstWhere(Aether.presetUsesMasque);
-      final tried = <String>{};
-      final pool = Aether.sniCandidates(
-        lastGood: 'last.example',
-        configured: options.masqueSni,
-      ).toSet();
-      final first = Aether.sniAttempts(preset, options, 'last.example', tried);
-      expect(first, [
+  test('manual protocol SNI batches still cap at five and avoid repeats', () {
+    const options = CoreOptions(
+      masqueSni:
+          'one.example,two.example,three.example,four.example,five.example,six.example,seven.example',
+    );
+    final preset = Aether.presets.firstWhere(Aether.presetUsesMasque);
+    final tried = <String>{};
+    final pool = Aether.sniCandidates(
+      lastGood: 'last.example',
+      configured: options.masqueSni,
+    ).toSet();
+    final first = Aether.sniAttempts(
+      preset,
+      options,
+      'last.example',
+      tried,
+      null,
+      false,
+    );
+    expect(
+      first.single,
+      'last.example,one.example,two.example,three.example,four.example',
+    );
+    while (tried.length < pool.length) {
+      final batch = Aether.sniAttempts(
+        preset,
+        options,
         'last.example',
-        'one.example',
-        'two.example',
-        'three.example',
-        'four.example',
-      ]);
-      while (tried.length < pool.length) {
-        final batch = Aether.sniAttempts(
-          preset,
-          options,
-          'last.example',
-          tried,
-        );
-        expect(batch.length, inInclusiveRange(1, 5));
-        expect(batch.toSet().intersection(tried), isEmpty);
-        tried.addAll(batch.cast<String>());
-      }
+        tried,
+        null,
+        false,
+      ).single!.split(',');
+      expect(batch.length, inInclusiveRange(1, 5));
+      expect(batch.toSet().intersection(tried), isEmpty);
+      tried.addAll(batch);
+    }
+    expect(
+      Aether.sniAttempts(preset, options, 'last.example', tried, null, false),
+      first,
+    );
+  });
+
+  test('short pools use every name once per scan and rotate the lead', () {
+    final preset = Aether.presets.firstWhere(Aether.presetUsesMasque);
+    final tried = {'one.example', 'two.example'};
+    final names = Aether.sniAttempts(
+      preset,
+      const CoreOptions(),
+      'one.example',
+      tried,
+      ['one.example', 'two.example', 'three.example'],
+    );
+    expect(names.first, startsWith('three.example,'));
+    expect(names.last, isNot(startsWith('three.example,')));
+    for (final batch in names) {
       expect(
-        Aether.sniAttempts(preset, options, 'last.example', tried).first,
-        'last.example',
+        batch!.split(','),
+        unorderedEquals(['one.example', 'two.example', 'three.example']),
+      );
+    }
+    expect(tried, isEmpty);
+    expect(
+      Aether.sniAttempts(preset, const CoreOptions(), null, {}, [
+        'only.example',
+      ]),
+      ['only.example', 'only.example'],
+    );
+    expect(Aether.autoSniSeconds(300, 0), 15);
+    expect(Aether.autoSniSeconds(300, 1), 20);
+    expect(Aether.autoSniSeconds(10, 0), 10);
+  });
+
+  test(
+    'Auto timeout cancels startup, not the session or a live tunnel',
+    () async {
+      final session = Cancel();
+      late Cancel probe;
+      final lateResult = await Aether.autoSniStartup(
+        session,
+        const Duration(milliseconds: 25),
+        (token) async {
+          probe = token;
+          await token.delay(500);
+          return (true, null);
+        },
+      );
+      expect(lateResult.$1, isFalse);
+      expect(probe.isCancelled, isTrue);
+      expect(session.isCancelled, isFalse);
+      final ok = await Aether.autoSniStartup(
+        session,
+        const Duration(seconds: 1),
+        (_) async => (true, 23),
+      );
+      expect(ok, (true, 23));
+      final pending = Aether.autoSniStartup(
+        session,
+        const Duration(seconds: 2),
+        (_) => Future.delayed(const Duration(seconds: 1), () => (true, 23)),
+      );
+      session.cancel();
+      await expectLater(
+        pending.timeout(const Duration(milliseconds: 300)),
+        throwsA(isA<Cancelled>()),
+      );
+      await expectLater(
+        Aether.autoSniStartup(
+          session,
+          const Duration(seconds: 1),
+          (_) async => (true, 0),
+        ),
+        throwsA(isA<Cancelled>()),
       );
     },
   );
@@ -344,6 +460,10 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('sni-widget-');
     Aether.dir = dir.path;
     Aether.exe = '${dir.path}/missing-core';
+    final settings = File('${dir.path}/settings.txt')
+      ..writeAsStringSync(
+        'Preset=-1\nLastProtocol=MASQUE HTTP/2 → Psiphon\nLastMasqueSni=github.com\n',
+      );
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     addTearDown(() async {
       await tester.runAsync(() async {
@@ -362,6 +482,14 @@ void main() {
       MaterialApp(theme: Palette.theme, home: const HomePage()),
     );
     await tester.pumpAndSettle();
+    expect(
+      settings.readAsStringSync(),
+      contains(
+        'LastProtocol=MASQUE HTTP/2 → Psiphon\nLastMasqueSni=github.com\n',
+      ),
+      reason: 'startup must preserve the working pair without changing Auto',
+    );
+    expect(settings.readAsStringSync(), contains('Preset=-1\n'));
     await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Server preferences'));

@@ -33,6 +33,8 @@ record Preset(string Name, string Args, int StartupSecs = Aether.FastSecs, strin
     public string Label => ManualOnly ? Name + " (manual)" : Name;
 }
 
+internal enum ConnectionStage { Starting = 1, Searching, Gateway, Tunnel, Proxy, Internet, Tun, Connected }
+
 // One core "exit:" line, parsed so the GUI can show where the tunnel exits.
 // Example: "[+] masque-in-masque exit: 104.28.214.161, IR via FRA, 448ms to cloudflare, warp on"
 record ExitInfo(string Ip, string CountryCode, string? Colo, int? LatencyMs, bool Warp);
@@ -240,11 +242,12 @@ static class Aether
     public static int[] ParseOrder(string? text) => (text ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)
         .Select(s => int.TryParse(s, out var i) ? i : -1).Where(i => i >= 0 && i < Presets.Length).Distinct().ToArray();
 
-    // A saved order is used as is. Otherwise the preferred Psiphon routes come first, then from past connects
+    // Start with the two enabled MASQUE → Psiphon routes, keeping the rest of the saved order.
+    // Otherwise the preferred Psiphon routes come first, then from past connects
     // (preset index -> ms to connect, -1 = failed last time): fastest first, then WireGuard on a fresh run,
     // then never tried, then failed; other ties shuffled (OrderBy is stable).
     public static List<Preset> AutoOrder(IReadOnlyDictionary<int, int> connectMs, int[]? saved = null) => saved is { Length: > 0 }
-        ? saved.Select(i => Presets[i]).ToList()
+        ? saved.Select(i => Presets[i]).OrderBy(p => Math.Min(PreferredPriority(p.Name), 2)).ToList()
         : AutoPresets
         .OrderBy(_ => Random.Shared.Next())
         .OrderBy(p => PreferredPriority(p.Name) < PreferredAutoPresets.Length ? 0 : 1)
@@ -512,17 +515,52 @@ static class Aether
     public static bool UsesMasque(Preset p) => p.Args.Split(' ')
         .Any(a => a is "--masque" or "--mim" or "--masque-in-masque" or "--gool");
 
+    public const int ResumeSeconds = 15;
+
+    public static Preset? ResumePreset(string? name, string sni, IEnumerable<Preset> enabled, CoreOptions options,
+        IReadOnlyList<string>? suggestions)
+    {
+        var preset = enabled.FirstOrDefault(p => p.Name == name);
+        if (preset is null) return null;
+        if (!UsesMasque(preset) || options.HasMasqueSniOverride || !options.AutoMasqueSni)
+            return sni.Length == 0 ? preset : null;
+        var personal = CoreOptions.NormalizeMasqueSni(options.MasqueSni).Split(',', StringSplitOptions.RemoveEmptyEntries);
+        var published = suggestions ?? CoreOptions.MasqueSniSuggestions;
+        if (sni.Length == 0) return personal.Length == 0 && published.Count == 0 ? preset : null;
+        return personal.Contains(sni) || published.Contains(sni) ? preset : null;
+    }
+
+    public static int AutoSniSeconds(int seconds, int attempt) => Math.Min(seconds, attempt == 0 ? 15 : 20);
+
     public static IReadOnlyList<string?> SniAttempts(Preset p, CoreOptions options, string? lastGood = null, HashSet<string>? tried = null,
-        IReadOnlyList<string>? suggestions = null)
+        IReadOnlyList<string>? suggestions = null, bool auto = true)
     {
         if (!options.AutoMasqueSni || options.HasMasqueSniOverride || !UsesMasque(p)) return [null];
+        if (auto)
+        {
+            // Shuffle personal and published names together, without pinning the last working name.
+            var personal = CoreOptions.NormalizeMasqueSni(options.MasqueSni).Split(',', StringSplitOptions.RemoveEmptyEntries);
+            var pool = personal.Union(suggestions ?? CoreOptions.MasqueSniSuggestions).ToArray();
+            if (pool.Length == 0) return [null];
+            Random.Shared.Shuffle(pool);
+            var ordered = pool.Where(n => tried?.Contains(n) != true).Take(10).ToList();
+            if (ordered.Count < 10 && tried is { Count: > 0 })
+            {
+                ordered.AddRange(pool.Where(tried.Contains).Take(10 - ordered.Count));
+                tried.Clear();
+            }
+            // One comma-separated list per core scan. Rotate the lead even for short feeds.
+            var offset = ordered.Count > 5 ? 5 : 1;
+            var second = ordered.Skip(offset).Concat(ordered.Take(offset));
+            return [string.Join(",", ordered.Take(5)), string.Join(",", second.Take(5))];
+        }
         var names = SniCandidates(lastGood, options.MasqueSni, tried, suggestions: suggestions);
         if (names.Count == 0 && tried is { Count: > 0 })
         {
             tried.Clear();
             names = SniCandidates(lastGood, options.MasqueSni, suggestions: suggestions);
         }
-        return names.Count == 0 ? [null] : names.Take(5).Cast<string?>().ToArray();
+        return [names.Count == 0 ? null : string.Join(",", names.Take(5))];
     }
 
     // Last known working name first, then custom names, then a shuffled suggestion list.
@@ -684,24 +722,56 @@ static class Aether
     public static async Task<(bool Connected, int? DelayMs)> WaitConnectedAsync(
         Process proc, int startupSecs, CancellationToken ct, bool realDelayTest = DefaultRealDelayTest,
         Func<bool>? isReady = null, int? validationTimeoutMs = null, Func<bool>? validated = null,
-        Func<CancellationToken, Task<bool>>? firstPingFailed = null)
+        Func<CancellationToken, Task<bool>>? firstPingFailed = null, bool autoSni = false,
+        Action<ConnectionStage>? progress = null)
+    {
+        // The deadline covers readiness and the internet probe, never the connected session.
+        using var deadline = autoSni ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+        deadline?.CancelAfter(TimeSpan.FromSeconds(startupSecs));
+        try
+        {
+            var result = await WaitForProxyAsync(proc, startupSecs, deadline?.Token ?? ct, realDelayTest,
+                isReady, validationTimeoutMs, validated, firstPingFailed, progress);
+            ct.ThrowIfCancellationRequested();
+            return deadline?.IsCancellationRequested == true ? (false, null) : result;
+        }
+        catch (OperationCanceledException) when (deadline?.IsCancellationRequested == true && !ct.IsCancellationRequested)
+        {
+            return (false, null);
+        }
+    }
+
+    private static async Task<(bool Connected, int? DelayMs)> WaitForProxyAsync(
+        Process proc, int startupSecs, CancellationToken ct, bool realDelayTest,
+        Func<bool>? isReady, int? validationTimeoutMs, Func<bool>? validated,
+        Func<CancellationToken, Task<bool>>? firstPingFailed, Action<ConnectionStage>? progress)
     {
         var sw = Stopwatch.StartNew();
         long? upAt = null;
         while (!proc.HasExited)
         {
-            if (upAt is null && await PortOpenAsync(ct)) upAt = sw.ElapsedMilliseconds;
+            if (upAt is null && await PortOpenAsync(ct))
+            {
+                upAt = sw.ElapsedMilliseconds;
+                progress?.Invoke(ConnectionStage.Proxy);
+            }
             var tunnelValidated = validationTimeoutMs is null || validated?.Invoke() == true;
             if (upAt is not null && tunnelValidated && !realDelayTest)
             {
                 if (isReady?.Invoke() ?? true)
                 {
+                    if (firstPingFailed is not null) progress?.Invoke(ConnectionStage.Internet);
                     var failed = firstPingFailed is not null && await firstPingFailed(ct);
                     ct.ThrowIfCancellationRequested();
                     return (!failed && !proc.HasExited, null);
                 }
             }
-            else if (upAt is not null && tunnelValidated && await PingAsync(ct) is int ms) return (true, ms);
+            else if (upAt is not null && tunnelValidated)
+            {
+                progress?.Invoke(ConnectionStage.Internet);
+                progress = null; // retries are still the same stage
+                if (await PingAsync(ct) is int ms) return (true, ms);
+            }
             var t = sw.ElapsedMilliseconds;
             if (!tunnelValidated && t > validationTimeoutMs) return (false, null);
             if (t > startupSecs * 1000 && (upAt is null || t - upAt > ConnectTimeoutMs)) return (false, null);

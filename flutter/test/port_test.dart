@@ -65,13 +65,36 @@ void main() {
     expect(result.$1, isTrue);
     expect(result.$2, isNull);
 
+    final stages = <StartupStage>[];
     final unvalidated = await Aether.waitConnected(
-      proc, 30, Cancel(), null, false, () => true, 0, () => false,
+      proc,
+      30,
+      Cancel(),
+      null,
+      false,
+      () => true,
+      0,
+      () => false,
+      null,
+      stages.add,
     ).timeout(const Duration(seconds: 2));
-    expect(unvalidated, (false, null), reason: 'ready cannot bypass validation');
+    expect(stages, [
+      StartupStage.proxy,
+    ], reason: 'Port alone does not start the internet test');
+    expect(unvalidated, (
+      false,
+      null,
+    ), reason: 'ready cannot bypass validation');
 
     final validated = await Aether.waitConnected(
-      proc, 30, Cancel(), null, false, () => true, 0, () => true,
+      proc,
+      30,
+      Cancel(),
+      null,
+      false,
+      () => true,
+      0,
+      () => true,
     ).timeout(const Duration(seconds: 2));
     expect(validated, (true, null));
 
@@ -87,6 +110,7 @@ void main() {
       () async => true,
     ).timeout(const Duration(seconds: 2));
     expect(noInternet, (false, null), reason: 'failed first probe rejects SNI');
+    stages.clear();
     final goodInternet = await Aether.waitConnected(
       proc,
       30,
@@ -96,7 +120,11 @@ void main() {
       () => true,
       0,
       () => true,
-      () async => false,
+      () async {
+        expect(stages, [StartupStage.proxy, StartupStage.internet]);
+        return false;
+      },
+      stages.add,
     ).timeout(const Duration(seconds: 2));
     expect(goodInternet, (true, null));
   });
