@@ -139,9 +139,9 @@ static class Aether
     private static readonly string Exe = Path.Combine(Dir, "aether.exe");
 
     private const string Warp = " --turbo -4 --quick-reconnect";
-    // Default try time per protocol: MASQUE-in-MASQUE and Psiphon routes often need more than 30s. Saved 30s (the old default) moves up.
-    public const int DefaultTrySecs = 60;
-    public static int MigrateTrySecs(int saved) => saved == 30 ? DefaultTrySecs : saved;
+    // One limit for every try. A saved 60s (the old default) moves to it once; a 60 typed later stays.
+    public const int DefaultTrySecs = 30;
+    public static int MigrateTrySecs(int saved, bool migrated) => saved == 60 && !migrated ? DefaultTrySecs : saved;
     public const int FastSecs = 30; // default Auto attempt budget; slow Psiphon routes can also be included
 
     // The protocol menu aether itself offers. Tor/Psiphon bootstrap slowly (tor tries 75s plainly, then bridges;
@@ -510,7 +510,7 @@ static class Aether
     public static bool UsesMasque(Preset p) => p.Args.Split(' ')
         .Any(a => a is "--masque" or "--mim" or "--masque-in-masque" or "--gool");
 
-    public const int ResumeSeconds = 15;
+    public const int ResumeSeconds = DefaultTrySecs;
 
     public static Preset? ResumePreset(string? name, string sni, IEnumerable<Preset> enabled, CoreOptions options,
         IReadOnlyList<string>? suggestions)
@@ -531,7 +531,7 @@ static class Aether
         saved.Args.Split(' ').Any(a => a is "--psiphon" or "--psiphon-only") ? []
             : enabled.Where(p => PreferredPriority(p.Name) < 2).OrderBy(p => PreferredPriority(p.Name)).ToArray();
 
-    public static int AutoSniSeconds(int seconds, int attempt) => Math.Min(seconds, attempt == 0 ? 15 : 20);
+    public static int AutoSniSeconds(int seconds) => Math.Min(seconds, DefaultTrySecs);
 
     public static IReadOnlyList<string?> SniAttempts(Preset p, CoreOptions options, string? lastGood = null, HashSet<string>? tried = null,
         IReadOnlyList<string>? suggestions = null, bool auto = true)
@@ -539,11 +539,12 @@ static class Aether
         if (!options.AutoMasqueSni || options.HasMasqueSniOverride || !UsesMasque(p)) return [null];
         if (auto)
         {
-            // Shuffle personal and published names together, without pinning the last working name.
+            // Names that connected on this network lead; the rest of the personal and published names are shuffled.
             var personal = CoreOptions.NormalizeMasqueSni(options.MasqueSni).Split(',', StringSplitOptions.RemoveEmptyEntries);
             var pool = personal.Union(suggestions ?? CoreOptions.MasqueSniSuggestions).ToArray();
             if (pool.Length == 0) return [null];
             Random.Shared.Shuffle(pool);
+            pool = CoreOptions.NormalizeMasqueSni(lastGood).Split(',').Intersect(pool).Union(pool).ToArray();
             var ordered = pool.Where(n => tried?.Contains(n) != true).Take(10).ToList();
             if (ordered.Count < 10 && tried is { Count: > 0 })
             {
@@ -564,7 +565,7 @@ static class Aether
         return [names.Count == 0 ? null : string.Join(",", names.Take(5))];
     }
 
-    // Last known working name first, then custom names, then a shuffled suggestion list.
+    // Last known working names first, then custom names, then a shuffled suggestion list.
     public static List<string> SniCandidates(string? lastGood, string configured = "", IReadOnlyCollection<string>? exclude = null, Random? random = null, IReadOnlyList<string>? suggestions = null)
     {
         exclude ??= [];
@@ -574,8 +575,8 @@ static class Aether
             if (name.Length != 0 && !exclude.Contains(name) && !list.Contains(name)) list.Add(name);
         }
         var personal = CoreOptions.NormalizeMasqueSni(configured).Split(',', StringSplitOptions.RemoveEmptyEntries);
-        var last = CoreOptions.NormalizeMasqueSni(lastGood);
-        if (suggestions is null || suggestions.Contains(last) || personal.Contains(last)) Add(last);
+        foreach (var last in CoreOptions.NormalizeMasqueSni(lastGood).Split(','))
+            if (suggestions is null || suggestions.Contains(last) || personal.Contains(last)) Add(last);
         foreach (var name in personal) Add(name);
         var rest = (suggestions ?? CoreOptions.MasqueSniSuggestions).Where(n => !exclude.Contains(n) && !list.Contains(n)).ToList();
         for (var i = rest.Count - 1; i > 0; i--)

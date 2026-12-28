@@ -231,10 +231,10 @@ class Aether {
   }
 
   static const _warp = '--turbo -4 --quick-reconnect';
-  // Default try time per protocol: MASQUE-in-MASQUE and Psiphon routes often need more than 30s.
-  static const defaultTrySecs = 60;
-  // Saved 30s (the old default) moves up.
-  static int migrateTrySecs(int saved) => saved == 30 ? defaultTrySecs : saved;
+  // One limit for every try. A saved 60s (the old default) moves to it once; a 60 typed later stays.
+  static const defaultTrySecs = 30;
+  static int migrateTrySecs(int saved, bool migrated) =>
+      saved == 60 && !migrated ? defaultTrySecs : saved;
   static const fastSecs =
       30; // default Auto attempt budget; slow Psiphon routes can also be included
 
@@ -451,6 +451,15 @@ class Aether {
       return await _ch.invokeMethod<bool>('networkAvailable') ?? true;
     } catch (_) {
       return true;
+    }
+  }
+
+  // Which mobile operator or Wi-Fi network the phone is on; empty when unknown.
+  static Future<String> networkId() async {
+    try {
+      return await _ch.invokeMethod<String>('networkId') ?? '';
+    } catch (_) {
+      return '';
     }
   }
 
@@ -867,7 +876,7 @@ class Aether {
         ].contains(a),
       );
 
-  static const resumeSeconds = 15;
+  static const resumeSeconds = defaultTrySecs;
 
   static Preset? resumePreset(
     String? name,
@@ -901,8 +910,7 @@ class Aether {
         ...enabled.where((p) => p.name == name),
   ];
 
-  static int autoSniSeconds(int seconds, int attempt) =>
-      min(seconds, attempt == 0 ? 15 : 20);
+  static int autoSniSeconds(int seconds) => min(seconds, defaultTrySecs);
 
   // Bound proxy/VPN startup and the internet probe, not the connected session.
   static Future<(bool, int?)> autoSniStartup(
@@ -938,12 +946,18 @@ class Aether {
       return [null];
     }
     if (auto) {
-      // Personal and published names have equal priority, including the last good one.
-      final pool = <String>{
+      // Names that connected on this network lead; the rest of the personal and published names are shuffled.
+      final names = <String>{
         ...CoreOptions.normalizeMasqueSni(options.masqueSni).split(','),
         ...suggestions ?? CoreOptions.masqueSniSuggestions,
       }.where((n) => n.isNotEmpty).toList()..shuffle();
-      if (pool.isEmpty) return [null];
+      if (names.isEmpty) return [null];
+      final pool = <String>{
+        ...CoreOptions.normalizeMasqueSni(
+          lastGood,
+        ).split(',').where(names.contains),
+        ...names,
+      };
       final ordered = pool
           .where((n) => tried?.contains(n) != true)
           .take(10)
@@ -974,7 +988,7 @@ class Aether {
     return [names.isEmpty ? null : names.take(5).join(',')];
   }
 
-  // Last known working name first, then custom names, then a shuffled suggestion list.
+  // Last known working names first, then custom names, then a shuffled suggestion list.
   static List<String> sniCandidates({
     String? lastGood,
     String configured = '',
@@ -990,11 +1004,12 @@ class Aether {
     }
 
     final personal = CoreOptions.normalizeMasqueSni(configured).split(',');
-    final last = CoreOptions.normalizeMasqueSni(lastGood);
-    if (suggestions == null ||
-        suggestions.contains(last) ||
-        personal.contains(last)) {
-      add(last);
+    for (final last in CoreOptions.normalizeMasqueSni(lastGood).split(',')) {
+      if (suggestions == null ||
+          suggestions.contains(last) ||
+          personal.contains(last)) {
+        add(last);
+      }
     }
     for (final name in personal) {
       add(name);

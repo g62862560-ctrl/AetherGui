@@ -19,6 +19,7 @@ import 'exit_info.dart';
 import 'palette.dart';
 import 'psiphon_countries.dart';
 import 'release_notes.dart';
+import 'route_memory.dart';
 import 'sni_feed.dart';
 
 export 'palette.dart' show Palette;
@@ -161,8 +162,8 @@ class _HomePageState extends State<HomePage> {
   (String, String)? _update; // a newer release as (tag, page)
   bool _updateChecked = false;
   String? _masqueSniError;
-  String? _lastProtocol;
-  String _lastMasqueSni = '';
+  var _routes = <NetworkRoute>[]; // what worked on each network
+  String? _network; // the network the current tries are planned for
   // Gateways and server names that worked on the old network may be blocked on this one.
   bool _newNetwork = false;
   bool _attemptConnected = false;
@@ -259,7 +260,10 @@ class _HomePageState extends State<HomePage> {
         RegExp(r'TrySeconds=(\d+)').firstMatch(s)?.group(1) ?? '',
       );
       if (seconds != null && seconds >= 5 && seconds <= 3600)
-        _trySeconds = Aether.migrateTrySecs(seconds);
+        _trySeconds = Aether.migrateTrySecs(
+          seconds,
+          s.contains('TryVersion=2'),
+        );
       if (s.contains('Scan=balanced')) _scan = 'balanced';
       _vpn = !s.contains('Mode=proxy');
       _showActivity = !s.contains('ShowActivity=0');
@@ -292,15 +296,25 @@ class _HomePageState extends State<HomePage> {
       _menuOrder = s.contains('OrderVersion=6')
           ? Aether.parseOrder(RegExp(r'MenuOrder=(.*)').firstMatch(s)?.group(1))
           : [];
-      final lastSni = RegExp(r'LastMasqueSni=(.*)').firstMatch(s)?.group(1);
-      if (lastSni != null) {
-        try {
-          _lastMasqueSni = CoreOptions.normalizeMasqueSni(lastSni);
-          _lastProtocol = RegExp(
-            r'^LastProtocol=(.+)$',
-            multiLine: true,
-          ).firstMatch(s)?.group(1);
-        } catch (_) {}
+      final routes = RegExp(
+        r'^Routes=(.+)$',
+        multiLine: true,
+      ).firstMatch(s)?.group(1);
+      if (routes != null) {
+        _routes = RouteMemory.parse(routes);
+      } else {
+        // Before 1.0.40 one route was saved for all networks.
+        final sni =
+            RegExp(r'LastMasqueSni=(.*)').firstMatch(s)?.group(1) ?? '';
+        final protocol = RegExp(
+          r'^LastProtocol=(.+)$',
+          multiLine: true,
+        ).firstMatch(s)?.group(1);
+        _routes = RouteMemory.parse(
+          RouteMemory.format([
+            (network: '', protocol: protocol, sni: sni, names: sni),
+          ]),
+        );
       }
     } catch (_) {}
     try {
@@ -704,9 +718,8 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
-  void _saveRoute(Preset? p, [String? sni]) {
-    _lastProtocol = p?.name;
-    _lastMasqueSni = sni ?? '';
+  void _saveRoutes(List<NetworkRoute> routes) {
+    _routes = routes;
     _saveSettings();
   }
 
@@ -723,9 +736,9 @@ class _HomePageState extends State<HomePage> {
     'AutoOrder=${_order.join(',')}\n'
     'MenuOrder=${_menuOrder.join(',')}\n'
     'Stats=${Aether.formatStats(_stats)}\n'
-    'LastProtocol=${_lastProtocol ?? ''}\nLastMasqueSni=$_lastMasqueSni\n'
+    'Routes=${RouteMemory.format(_routes)}\n'
     'OrderVersion=6\n'
-    'TrySeconds=$_trySeconds\n'
+    'TrySeconds=$_trySeconds\nTryVersion=2\n'
     'SplitMode=$_splitMode\nSplitApps=${_splitApps.join(',')}\n'
     'ShareLan=${Aether.shareLan ? 1 : 0}\n'
     'DirectIran=${Aether.directIran ? 1 : 0}\n',
@@ -787,19 +800,11 @@ class _HomePageState extends State<HomePage> {
     final untried = <Preset>[];
     final triedSnis = <Preset, Set<String>>{};
     var chosen = _preset;
-    var saved = Aether.resumePreset(
-      _lastProtocol,
-      _lastMasqueSni,
-      chosen < 0
-          ? Aether.autoOrder(_connectMs, _order)
-          : [Aether.presets[chosen]],
-      _coreOptions,
-      _sniSuggestions,
-    );
+    Preset? saved;
+    var savedSni = '';
     // One short try each before a saved route that does not use Psiphon.
-    final leads = saved == null || chosen >= 0
-        ? <Preset>[]
-        : Aether.psiphonFirst(saved, Aether.autoOrder(_connectMs, _order));
+    final leads = <Preset>[];
+    _network = null;
     try {
       if (!File(Aether.exe).existsSync())
         return _logError(
@@ -808,13 +813,6 @@ class _HomePageState extends State<HomePage> {
       // Started now, while the app is in front: Android refuses to start services from the background.
       if (!_vpn) await Aether.keepAlive();
       while (true) {
-        if (saved == null && untried.isEmpty) {
-          untried.addAll(
-            chosen < 0
-                ? Aether.autoOrder(_connectMs, _order)
-                : [Aether.presets[chosen]],
-          );
-        }
         // Offline: wait instead of spending protocols on a network that is not there.
         if (!await Aether.networkAvailable()) {
           _setStatus('Waiting for network', orange);
@@ -823,6 +821,41 @@ class _HomePageState extends State<HomePage> {
             await ct.delay(2000);
           }
         }
+        // Start with what worked on this network, at connect and again whenever the network changes.
+        final network = await Aether.networkId();
+        ct.check();
+        if (network != _network) {
+          _network = network;
+          leads.clear();
+          triedSnis.clear();
+          // The core's remembered gateways belong to the network that connected last.
+          final last = _routes.firstOrNull?.network ?? '';
+          if (last.isNotEmpty && network.isNotEmpty && last != network) {
+            _newNetwork = true;
+          }
+          final route = RouteMemory.find(_routes, network);
+          final enabled = chosen < 0
+              ? Aether.autoOrder(_connectMs, _order)
+              : [Aether.presets[chosen]];
+          savedSni = route.sni;
+          saved = Aether.resumePreset(
+            route.protocol,
+            route.sni,
+            enabled,
+            _coreOptions,
+            _sniSuggestions,
+          );
+          if (saved != null && chosen < 0) {
+            leads.addAll(Aether.psiphonFirst(saved, enabled));
+          }
+        }
+        if (saved == null && untried.isEmpty) {
+          untried.addAll(
+            chosen < 0
+                ? Aether.autoOrder(_connectMs, _order)
+                : [Aether.presets[chosen]],
+          );
+        }
         final leading = leads.isNotEmpty;
         final resuming = !leading && saved != null;
         final p = leading ? leads.removeAt(0) : saved ?? untried.removeAt(0);
@@ -830,11 +863,11 @@ class _HomePageState extends State<HomePage> {
           saved = null; // never consume a slot in the ordinary rotation
         final tried = triedSnis[p] ??= <String>{};
         final runs = resuming
-            ? [_lastMasqueSni.isEmpty ? null : _lastMasqueSni]
+            ? [savedSni.isEmpty ? null : savedSni]
             : Aether.sniAttempts(
                 p,
                 _coreOptions,
-                _lastMasqueSni,
+                RouteMemory.find(_routes, network).names,
                 tried,
                 _sniSuggestions,
                 chosen < 0,
@@ -860,7 +893,7 @@ class _HomePageState extends State<HomePage> {
             final limit = resuming
                 ? Aether.resumeSeconds
                 : autoSni || leading
-                ? Aether.autoSniSeconds(seconds, i)
+                ? Aether.autoSniSeconds(seconds)
                 : seconds;
             if (resuming) {
               _step('Trying saved route: ${p.name} ${sni ?? ''} (${limit}s).');
@@ -885,7 +918,9 @@ class _HomePageState extends State<HomePage> {
             );
             attempt.check();
             if (resuming && !_attemptConnected && !_attemptOffline) {
-              _saveRoute(null);
+              // Another network by now: the route is not to blame, its own one comes next.
+              if (await Aether.networkId() != network) break;
+              _saveRoutes(RouteMemory.failed(_routes, network));
               _droppedPreset = Aether.presets.indexOf(p);
               _step('Saved route failed. Starting a fresh search.', orange);
               break;
@@ -902,6 +937,11 @@ class _HomePageState extends State<HomePage> {
                 await attempt.delay(2000);
               }
               attempt.check();
+              if (await Aether.networkId() != network) {
+                // Another network came back: its own route goes first.
+                if (!resuming && !leading) untried.insert(0, p);
+                break;
+              }
               i--; // retry the same batch once the network returns
               continue;
             }
@@ -1273,7 +1313,15 @@ class _HomePageState extends State<HomePage> {
     if (workingSni case final name?) {
       _step('${p.name}: server name $name connected.', seaGreen);
     }
-    void rememberRoute() => _saveRoute(p, sni == null ? null : workingSni);
+    final network = _network ?? '';
+    void rememberRoute() => _saveRoutes(
+      RouteMemory.connected(
+        _routes,
+        network,
+        p.name,
+        sni == null ? '' : workingSni ?? '',
+      ),
+    );
     if (probeBeforeConnect || realDelayTest) rememberRoute();
     final slow = Aether.isSlowRoute(p);
     final probeTimeout = Duration(seconds: slow ? 15 : 3);
@@ -1355,8 +1403,9 @@ class _HomePageState extends State<HomePage> {
       if (restart == 'network') {
         _lastReason = 'The network changed';
         _newNetwork = true;
-        _saveRoute(null);
-        _log('New network: saved gateway and server name cleared.');
+        _log(
+          'New network: starting with what worked there before, if anything did.',
+        );
       }
       _log('${p.name}: $why; reconnecting with a fresh scan.');
       _addStep('${p.name}: $why; reconnecting.', orange);
@@ -1700,7 +1749,7 @@ class _HomePageState extends State<HomePage> {
       tip,
     );
     _log(
-      '3. Auto retries the last working route for 15s; if it does not use Psiphon, the two MASQUE Psiphon routes get one try first. A fresh search starts with MASQUE HTTP/2 → Psiphon and MASQUE-in-MASQUE → Psiphon if enabled. Automatic SNI: up to five names per batch, 15s for the first batch and 20s for the second. Other protocols: $_trySeconds s each.',
+      '3. Auto retries the last working route for ${Aether.resumeSeconds}s; if it does not use Psiphon, the two MASQUE Psiphon routes get one try first. A fresh search starts with MASQUE HTTP/2 → Psiphon and MASQUE-in-MASQUE → Psiphon if enabled. Automatic SNI: two batches of up to five names, up to ${Aether.defaultTrySecs}s each. Other protocols: $_trySeconds s each.',
       tip,
     );
   }
@@ -2268,7 +2317,7 @@ class _HomePageState extends State<HomePage> {
       ];
       _preset = -1;
     });
-    _saveRoute(null);
+    _saveRoutes([]);
     await _connect();
   }
 
@@ -3007,7 +3056,7 @@ class _HomePageState extends State<HomePage> {
           contentPadding: EdgeInsets.zero,
           title: const Text('Automatic SNI'),
           subtitle: const Text(
-            'Auto tries up to five random names together per MASQUE protocol (15s), then retries with a second batch (20s). Manual mode uses one batch.',
+            'Auto tries up to five random names together per MASQUE protocol, then retries with a second batch (up to 30s each). Manual mode uses one batch.',
           ),
           value: _coreOptions.autoMasqueSni,
           onChanged: busy ? null : _setAutoMasqueSni,

@@ -16,6 +16,7 @@
     <Compile Include="..\CoreSettingsForm.cs" Link="CoreSettingsForm.cs" />
     <Compile Include="..\Form1.cs" Link="Form1.cs" />
     <Compile Include="..\ConnectionService.cs" Link="ConnectionService.cs" />
+    <Compile Include="..\RouteMemory.cs" Link="RouteMemory.cs" />
     <Compile Include="..\MixedProxy.cs" Link="MixedProxy.cs" />
     <Compile Include="..\Form1.Designer.cs" Link="Form1.Designer.cs" />
     <Compile Include="..\Form1.Appearance.cs" Link="Form1.Appearance.cs" />

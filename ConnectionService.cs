@@ -23,9 +23,11 @@ internal sealed class ConnectionService
 
     // Auto tries the current ranked list once per cycle; a manual choice repeats until Next.
     // The steps in first run once before that; the caller empties the queue when one of them connects.
+    // beforeTry runs ahead of every try with the current choice and may refill that queue.
     public async Task RunAsync(int chosen, Func<Preset, CancellationToken, Task> connect,
         Func<CancellationToken, Task<bool>> prepare,
-        Func<IEnumerable<Preset>> autoOrder, Action<int> onNext, Queue<Func<CancellationToken, Task>>? first = null)
+        Func<IEnumerable<Preset>> autoOrder, Action<int> onNext, Queue<Func<CancellationToken, Task>>? first = null,
+        Func<int, CancellationToken, Task>? beforeTry = null)
     {
         if (IsRunning) throw new InvalidOperationException("Connection loop already running.");
         using var session = new CancellationTokenSource();
@@ -43,6 +45,7 @@ internal sealed class ConnectionService
                 try
                 {
                     if (_nextRequested) attempt.Cancel();
+                    if (beforeTry is not null) await beforeTry(chosen, attempt.Token);
                     var step = first is { Count: > 0 } ? first.Dequeue() : null;
                     if (step is not null) await step(attempt.Token);
                     else

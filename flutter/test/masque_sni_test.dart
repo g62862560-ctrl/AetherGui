@@ -163,7 +163,7 @@ void main() {
     final wg = Aether.presets.firstWhere((p) => p.name == 'WireGuard');
     const options = CoreOptions();
     const names = ['ok.example'];
-    expect(Aether.resumeSeconds, 15);
+    expect(Aether.resumeSeconds, 30);
     expect(
       Aether.resumePreset(p.name, names.first, [wg, p], options, names),
       p,
@@ -296,9 +296,8 @@ void main() {
       ]),
       ['only.example', 'only.example'],
     );
-    expect(Aether.autoSniSeconds(300, 0), 15);
-    expect(Aether.autoSniSeconds(300, 1), 20);
-    expect(Aether.autoSniSeconds(10, 0), 10);
+    expect(Aether.autoSniSeconds(300), 30);
+    expect(Aether.autoSniSeconds(10), 10);
   });
 
   test(
@@ -496,7 +495,7 @@ void main() {
     expect(
       settings.readAsStringSync(),
       contains(
-        'LastProtocol=MASQUE HTTP/2 → Psiphon\nLastMasqueSni=github.com\n',
+        'Routes=[{"network":"","protocol":"MASQUE HTTP/2 → Psiphon","sni":"github.com","names":"github.com"}]\n',
       ),
       reason: 'startup must preserve the working pair without changing Auto',
     );
@@ -579,9 +578,10 @@ void main() {
     );
   });
 
-  test('try time defaults to 60s and moves an old saved 30s up', () {
-    expect(Aether.defaultTrySecs, 60);
-    expect(Aether.migrateTrySecs(30), 60);
-    expect(Aether.migrateTrySecs(45), 45);
+  test('try time defaults to 30s and moves an old saved 60s once', () {
+    expect(Aether.defaultTrySecs, 30);
+    expect(Aether.migrateTrySecs(60, false), 30);
+    expect(Aether.migrateTrySecs(60, true), 60);
+    expect(Aether.migrateTrySecs(45, false), 45);
   });
 }

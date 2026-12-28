@@ -161,7 +161,7 @@ sealed class CoreSettingsForm : Form
         masqueLayout.Controls.Add(_autoMasqueSni);
         masqueLayout.Controls.Add(new Label { AutoSize = true, Dock = DockStyle.Top, Text =
             "Enter domains separated by commas, or leave blank for automatic choices.\n\n" +
-            "Auto tries up to five random names together per MASQUE protocol (15s), then retries with a second batch (20s). Manual mode uses one batch. Expert SNI overrides take precedence." });
+            "Auto tries up to five random names together per MASQUE protocol, then retries with a second batch (up to 30s each). Manual mode uses one batch. Expert SNI overrides take precedence." });
         masqueTab.Controls.Add(masqueLayout);
         // Under the tabs, so the one Save also saves the Auto order tab.
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom, Padding = new Padding(6) };

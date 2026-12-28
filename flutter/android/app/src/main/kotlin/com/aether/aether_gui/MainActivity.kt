@@ -10,6 +10,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import android.os.Bundle
 import android.net.VpnService
 import android.os.Build
@@ -22,6 +24,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.net.Inet4Address
 
 class MainActivity : FlutterActivity() {
     private var pendingConsent: Pair<Intent, MethodChannel.Result>? = null
@@ -139,6 +142,7 @@ class MainActivity : FlutterActivity() {
                 "networkAvailable" -> result.success(
                     getSystemService(ConnectivityManager::class.java).activeNetwork != null
                 )
+                "networkId" -> result.success(networkId())
                 "vpnStats" -> result.success(AetherVpn.stats()?.toList())
                 "installedApps" -> result.success(installedApps())
                 "vpnPause" -> beginVpnStop(result, AetherVpn.PAUSE)
@@ -227,6 +231,22 @@ class MainActivity : FlutterActivity() {
             repeat(20) { if (!ours()) return@Thread; Thread.sleep(100) }
             if (ours()) android.os.Process.sendSignal(pid, 9)
         }.start()
+    }
+
+    // Tells networks apart without extra permissions: the data SIM's operator code, or the Wi-Fi router and its DNS.
+    private fun networkId(): String {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        val network = lastNetwork ?: manager.activeNetwork ?: return ""
+        if (manager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
+            val sim = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) SubscriptionManager.getActiveDataSubscriptionId()
+                else SubscriptionManager.getDefaultDataSubscriptionId()
+            val phone = getSystemService(TelephonyManager::class.java)
+            return "cell:" + (if (SubscriptionManager.isValidSubscriptionId(sim)) phone.createForSubscriptionId(sim) else phone).simOperator
+        }
+        val link = manager.getLinkProperties(network) ?: return ""
+        val router = link.routes.filter { it.isDefaultRoute }.mapNotNull { it.gateway }.filterIsInstance<Inet4Address>()
+        val dns = link.dnsServers.filterIsInstance<Inet4Address>()
+        return if (router.isEmpty()) "" else "lan:" + (router + dns).mapNotNull { it.hostAddress }.joinToString(",")
     }
 
     // Opens a system screen; false when this device has no such screen (the caller falls back).

@@ -27,10 +27,9 @@ public partial class Form1 : Form
     private static readonly string[] ScanModes = ["turbo", "balanced"]; // saved as an index into this
     private Dictionary<int, int> _connectMs = []; // last connection time by preset; negative = failures in a row
     private Dictionary<int, ProtocolStat> _stats = []; // history shown in Core settings > Auto order
-    private string? _lastProtocol;
     private Aether.Updates? _updates; // the last successful check
     private readonly Queue<Func<CancellationToken, Task>> _firstSteps = new(); // before the Auto rotation; emptied once connected
-    private string _lastMasqueSni = "";
+    private List<NetworkRoute> _routes = []; // what worked on each network
     private bool _newNetwork; // gateways and server names that worked on the old network may be blocked on this one
     private readonly SniFeed _sniFeed;
     private readonly CancellationTokenSource _feedStop = new();
@@ -68,14 +67,17 @@ public partial class Form1 : Form
             savedMenuText = key?.GetValue("MenuOrder") as string;
             cboScan.SelectedIndex = key?.GetValue("Scan") is 1 ? 1 : 0;
             numTrySeconds.Value = key?.GetValue("TrySeconds") is int seconds && seconds >= numTrySeconds.Minimum && seconds <= numTrySeconds.Maximum
-                ? Aether.MigrateTrySecs(seconds) : Aether.DefaultTrySecs;
-            _connectMs = Aether.ParseConnectMs(key?.GetValue("ConnectMs") as string);
-            try
+                ? Aether.MigrateTrySecs(seconds, key.GetValue("TryVersion") is 2) : Aether.DefaultTrySecs;
+            if (key?.GetValue("TryVersion") is not 2)
             {
-                _lastMasqueSni = CoreOptions.NormalizeMasqueSni(key?.GetValue("LastMasqueSni") as string);
-                _lastProtocol = key?.GetValue("LastProtocol") as string;
+                SaveSetting("TrySeconds", (int)numTrySeconds.Value);
+                SaveSetting("TryVersion", 2);
             }
-            catch (FormatException) { _lastMasqueSni = ""; }
+            _connectMs = Aether.ParseConnectMs(key?.GetValue("ConnectMs") as string);
+            // Before 1.0.40 one route was saved for all networks.
+            var oldSni = key?.GetValue("LastMasqueSni") as string ?? "";
+            _routes = RouteMemory.Parse(key?.GetValue("Routes") as string
+                ?? RouteMemory.Format([new("", key?.GetValue("LastProtocol") as string, oldSni, oldSni)]));
             if (key?.GetValue("OrderVersion") is not 6)
             {
                 Aether.SavedOrder = []; // apply the new preferred order once
@@ -299,16 +301,10 @@ public partial class Form1 : Form
         key.SetValue(name, value);
     }
 
-    private void SaveRoute(Preset? preset, string? sni = null)
+    private void SaveRoutes(List<NetworkRoute> routes)
     {
-        _lastProtocol = preset?.Name;
-        _lastMasqueSni = sni ?? "";
-        using var key = Registry.CurrentUser.CreateSubKey(SettingsKey);
-        // Invalidate the old pair before replacing its server name.
-        key.DeleteValue("LastProtocol", false);
-        if (_lastMasqueSni.Length == 0) key.DeleteValue("LastMasqueSni", false);
-        else key.SetValue("LastMasqueSni", _lastMasqueSni);
-        if (_lastProtocol is not null) key.SetValue("LastProtocol", _lastProtocol);
+        _routes = routes;
+        SaveSetting("Routes", RouteMemory.Format(routes));
     }
 
     private async void btnConnect_Click(object? sender, EventArgs e)
@@ -327,28 +323,39 @@ public partial class Form1 : Form
         try
         {
             StartWatchdog();
-            var enabled = chosen < 0 ? Aether.AutoOrder(_connectMs, Aether.SavedOrder) : [Aether.Presets[chosen]];
-            var saved = Aether.ResumePreset(_lastProtocol, _lastMasqueSni, enabled, _coreOptions, _sniFeed.PublishedNames);
             var triedSnis = new Dictionary<Preset, HashSet<string>>();
             Task Connect(Preset p, bool once, CancellationToken ct)
             {
                 if (!triedSnis.TryGetValue(p, out var tried)) triedSnis[p] = tried = [];
                 return ConnectAndMonitorAsync(p, scan, startupSeconds, tried, chosen < 0, once, ct);
             }
-            _firstSteps.Clear();
-            if (saved is not null)
+            string? planned = null;
+            // Start with what worked on this network, at connect and again whenever the network changes.
+            async Task PlanAsync(int current, CancellationToken ct)
             {
-                if (chosen < 0)
+                await WaitForNetworkAsync(ct);
+                var network = Aether.NetworkSignature();
+                if (network.Length == 0 || network == planned) return;
+                planned = network;
+                _firstSteps.Clear();
+                triedSnis.Clear();
+                // The core's remembered gateways belong to the network that connected last.
+                if (_routes.Count > 0 && _routes[0].Network is { Length: > 0 } last && last != network) _newNetwork = true;
+                var route = RouteMemory.Find(_routes, network);
+                var enabled = current < 0 ? Aether.AutoOrder(_connectMs, Aether.SavedOrder) : [Aether.Presets[current]];
+                if (Aether.ResumePreset(route.Protocol, route.Sni, enabled, _coreOptions, _sniFeed.PublishedNames) is not { } saved) return;
+                if (current < 0)
                     foreach (var p in Aether.PsiphonFirst(saved, enabled)) _firstSteps.Enqueue(ct => Connect(p, true, ct));
-                _firstSteps.Enqueue(ct => ResumeAsync(saved, scan, ct));
+                _firstSteps.Enqueue(ct => ResumeAsync(saved, route.Sni, network, scan, ct));
             }
+            _firstSteps.Clear();
             await _connection.RunAsync(chosen, (p, ct) => Connect(p, false, ct),
                 PrepareConnectionAsync, () => Aether.AutoOrder(_connectMs, Aether.SavedOrder),
                 next =>
                 {
                     KillProcess();
                     Log($"Next protocol: {(next < 0 ? "Auto order" : Aether.Presets[next].Name)}.");
-                }, _firstSteps);
+                }, _firstSteps, PlanAsync);
         }
         catch (Exception ex) { Log($"Connection loop stopped ({ex.GetType().Name}): {ex.Message}"); }
         finally
@@ -382,7 +389,7 @@ public partial class Form1 : Form
     {
         if (_connection.IsRunning) return;
         _connectMs.Clear();
-        SaveRoute(null);
+        SaveRoutes([]);
         Aether.SavedOrder = [];
         var auto = Aether.AutoOrder(_connectMs).Select(p => Array.IndexOf(Aether.Presets, p)).ToArray();
         RefreshProtocolMenu([.. auto, .. Aether.MenuPresetIndexes.Except(auto)]);
@@ -480,19 +487,20 @@ public partial class Form1 : Form
     }
 
     // Returns when the preset fails to connect within the timeout, or after a connected session drops.
-    private async Task ResumeAsync(Preset p, string scan, CancellationToken ct)
+    private async Task ResumeAsync(Preset p, string savedSni, string network, string scan, CancellationToken ct)
     {
-        var sni = _lastMasqueSni.Length == 0 ? null : _lastMasqueSni;
+        var sni = savedSni.Length == 0 ? null : savedSni;
         while (true)
         {
             await WaitForNetworkAsync(ct);
+            if (Aether.NetworkSignature() != network) return; // another network: its own route comes next
             Log($"Trying saved route: {p.Name} {sni} ({Aether.ResumeSeconds}s).", Palette.Connecting);
             var result = await ConnectAttemptAsync(p, scan, Aether.ResumeSeconds, ct, sni, true, "Saved route");
             ct.ThrowIfCancellationRequested();
             if (result == AttemptResult.Offline) continue;
-            if (result == AttemptResult.Failed)
+            if (result == AttemptResult.Failed && Aether.NetworkSignature() == network)
             {
-                SaveRoute(null);
+                SaveRoutes(RouteMemory.Failed(_routes, network));
                 _droppedPreset = Array.IndexOf(Aether.Presets, p);
                 Log("Saved route failed. Starting a fresh search.", Palette.Connecting);
             }
@@ -502,16 +510,23 @@ public partial class Form1 : Form
 
     private async Task ConnectAndMonitorAsync(Preset p, string scan, int startupSeconds, HashSet<string> tried, bool auto, bool once, CancellationToken ct)
     {
-        var runs = Aether.SniAttempts(p, _coreOptions, _lastMasqueSni, tried, _sniFeed.PublishedNames, auto);
+        var runs = Aether.SniAttempts(p, _coreOptions, RouteMemory.Find(_routes, Aether.NetworkSignature()).Names, tried, _sniFeed.PublishedNames, auto);
         var autoSni = auto && runs[0] is not null;
         if (once) runs = [runs[0]];
+        await WaitForNetworkAsync(ct);
+        var network = Aether.NetworkSignature();
         for (var i = 0; i < runs.Count;)
         {
             ct.ThrowIfCancellationRequested();
             await WaitForNetworkAsync(ct);
             ct.ThrowIfCancellationRequested();
+            if (Aether.NetworkSignature() is { Length: > 0 } now && now != network)
+            {
+                if (!once) _connection.Retry = p; // after the new network's own route
+                return;
+            }
             var sni = runs[i];
-            var seconds = autoSni || once ? Aether.AutoSniSeconds(startupSeconds, i) : startupSeconds;
+            var seconds = autoSni || once ? Aether.AutoSniSeconds(startupSeconds) : startupSeconds;
             if (sni is not null) Log($"{p.Name}: SNI {sni} ({i + 1}/{runs.Count}, {seconds}s).", Palette.Connecting);
             var result = await ConnectAttemptAsync(p, scan, seconds, ct, sni, autoSni || once,
                 once ? "Psiphon first" : autoSni ? $"SNI {i + 1}/{runs.Count}" : null);
@@ -636,14 +651,14 @@ public partial class Form1 : Form
         _ = _sniFeed.CheckAsync(connected: true, token: _feedStop.Token);
         _ = CheckUpdatesQuietlyAsync(0); // GitHub may be reachable only through the tunnel
         if (workingSni is not null) Log($"{p.Name}: server name {workingSni} connected.", Palette.Connected);
-        void RememberRoute() => SaveRoute(p, activeSni is null ? null : workingSni);
+        var network = Aether.NetworkSignature();
+        void RememberRoute() => SaveRoutes(RouteMemory.Connected(_routes, network, p.Name, activeSni is null ? "" : workingSni ?? ""));
         if (probeBeforeConnect || realDelayTest) RememberRoute();
         _droppedPreset = -1;
         _newNetwork = false;
         _restart = null;
         _lastReason = null;
         ShowLastReason();
-        var network = Aether.NetworkSignature();
         _networkDirty = false;
         var slow = Aether.IsSlowRoute(p);
         SetStatus($"Connected: {p.Name}", Palette.Connected);
@@ -733,8 +748,7 @@ public partial class Form1 : Form
             {
                 _lastReason = "The network changed";
                 _newNetwork = true;
-                SaveRoute(null);
-                Log("New network: saved gateway and server name cleared.", Palette.Connecting);
+                Log("New network: starting with what worked there before, if anything did.", Palette.Connecting);
             }
             Log($"{p.Name}: {(restart == "network" ? "network changed" : "new scan")}; reconnecting with a fresh scan.", Palette.Connecting);
         }
@@ -1013,7 +1027,7 @@ public partial class Form1 : Form
         Log("=== Recommendations ===", head);
         Log($"1. {secrets} aether*.toml file(s) in {Aether.StateDir} hold private keys/tokens: keep this folder private, rotate keys if shared.", tip);
         Log("2. Enable 'Set system proxy' only when needed; anything with its own proxy settings can bypass it.", tip);
-        Log($"3. Auto retries the last working route for 15s; if it does not use Psiphon, the two MASQUE Psiphon routes get one try first. A fresh search starts with MASQUE HTTP/2 → Psiphon and MASQUE-in-MASQUE → Psiphon if enabled. Automatic SNI: up to five names per batch, 15s for the first batch and 20s for the second. Other protocols: {(int)numTrySeconds.Value}s each.", tip);
+        Log($"3. Auto retries the last working route for {Aether.ResumeSeconds}s; if it does not use Psiphon, the two MASQUE Psiphon routes get one try first. A fresh search starts with MASQUE HTTP/2 → Psiphon and MASQUE-in-MASQUE → Psiphon if enabled. Automatic SNI: two batches of up to five names, up to {Aether.DefaultTrySecs}s each. Other protocols: {(int)numTrySeconds.Value}s each.", tip);
     }
 
     private void SetStat(Label value, string text, Color color)

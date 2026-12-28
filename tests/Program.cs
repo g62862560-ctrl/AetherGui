@@ -96,6 +96,17 @@ static class Checks
             _ => Task.FromResult(true), () => [Aether.Presets[0]], _ => { }, steps)
             .WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
         Check(attempts.SequenceEqual([0, 1, 2]), "Next moves to the next first step, and a connected step drops the rest");
+
+        attempts.Clear();
+        var changes = 0;
+        connection.RunAsync(-1, (_, _) => { attempts.Add(2); if (attempts.Count > 3) connection.Disconnect(); return Task.CompletedTask; },
+            _ => Task.FromResult(true), () => [Aether.Presets[0]], _ => { }, steps, (_, _) =>
+            {
+                // The network changes before the first and the third try.
+                if (changes++ is 0 or 2) steps.Enqueue(_ => { attempts.Add(1); return Task.CompletedTask; });
+                return Task.CompletedTask;
+            }).WaitAsync(TimeSpan.FromSeconds(8)).GetAwaiter().GetResult();
+        Check(attempts.SequenceEqual([1, 2, 1, 2]), "A network change puts that network's own route ahead of the rotation");
         {
             Preset Named(string name) => Aether.Presets.Single(p => p.Name == name);
             Preset h2Psiphon = Named("MASQUE HTTP/2 → Psiphon"), mimPsiphon = Named("MASQUE-in-MASQUE → Psiphon"), h2 = Named("MASQUE HTTP/2");
@@ -352,12 +363,34 @@ static class Checks
         var rotationPreset = Aether.Presets.First(Aether.UsesMasque);
         var wg = Aether.Presets.Single(p => p.Name == "WireGuard");
         Check(Aether.ResumePreset(rotationPreset.Name, "ok.example", [wg, rotationPreset], new(), ["ok.example"]) == rotationPreset
-            && Aether.ResumePreset(wg.Name, "", [wg], new(), []) == wg && Aether.ResumeSeconds == 15,
-            "Resume a working enabled route, including routes without SNI, for 15 seconds");
+            && Aether.ResumePreset(wg.Name, "", [wg], new(), []) == wg && Aether.ResumeSeconds == 30,
+            "Resume a working enabled route, including routes without SNI, for 30 seconds");
         Check(Aether.ResumePreset(rotationPreset.Name, "ok.example", [wg], new(), ["ok.example"]) is null
             && Aether.ResumePreset(rotationPreset.Name, "ok.example", [rotationPreset], new(), []) is null
             && Aether.ResumePreset(rotationPreset.Name, "ok.example", [rotationPreset], envSni, ["ok.example"]) is null,
             "Never resume removed routes, removed names or names superseded by expert settings");
+        var routes = RouteMemory.Parse(RouteMemory.Format([new("", rotationPreset.Name, "old.example", "old.example")]));
+        Check(RouteMemory.Find(routes, "A").Sni == "old.example", "The route saved by an older version is used until a network has its own");
+        routes = RouteMemory.Connected(routes, "A", rotationPreset.Name, "a.example");
+        routes = RouteMemory.Connected(routes, "B", wg.Name, "");
+        Check(RouteMemory.Find(routes, "A") is { Sni: "a.example", Names: "a.example,old.example" }
+            && RouteMemory.Find(routes, "B") is { Sni: "", Names: "" } && RouteMemory.Find(routes, "C").Protocol is null,
+            "Each network keeps its own route and server names");
+        routes = RouteMemory.Failed(routes, "A");
+        Check(routes[0].Network == "B" && RouteMemory.Find(routes, "A") is { Protocol: null, Sni: "", Names: "a.example,old.example" }
+            && RouteMemory.Find(routes, "B").Protocol == wg.Name, "A failed route is dropped for its network only and its names stay");
+        foreach (var name in new[] { "b.example", "c.example", "b.example" }) routes = RouteMemory.Connected(routes, "A", wg.Name, name);
+        Check(RouteMemory.Find(routes, "A").Names == "b.example,c.example,a.example", "The newest three working names are kept");
+        for (var i = 0; i < 30; i++) routes = RouteMemory.Connected(routes, $"N{i}", wg.Name, "");
+        Check(routes.Count == 20 && routes[0].Network == "N29", "The oldest networks are forgotten");
+        Check(RouteMemory.Parse("broken").Count == 0 && RouteMemory.Parse("[null,{\"Network\":\"x\",\"Sni\":\"bad_name\"}]").Count == 0,
+            "A damaged route list is ignored");
+        var twenty = Enumerable.Range(0, 20).Select(i => $"n{i}.example").ToArray();
+        var known = Aether.SniAttempts(rotationPreset, new(), "n7.example,gone.example,n3.example", new(), twenty);
+        Check(known[0]!.StartsWith("n7.example,n3.example,") && known[0]!.Split(',').Length == 5 && !known[1]!.Contains("n7.example"),
+            "Names that worked on this network lead the first batch, removed names do not, and the second batch is new");
+        Check(Aether.SniAttempts(rotationPreset, new(), "n7.example,n3.example", new(), twenty, auto: false)[0]!.StartsWith("n7.example,n3.example,"),
+            "A manual protocol also starts with the names that worked");
         var manySnis = new CoreOptions { MasqueSni = "one.example,two.example,three.example,four.example,five.example,six.example,seven.example" };
         var triedSnis = new HashSet<string>();
         var pool = Aether.SniCandidates("last.example", manySnis.MasqueSni).ToHashSet();
@@ -368,8 +401,8 @@ static class Checks
             "Short pools use every name once per scan, with an untried name first and a different second lead");
         Check(Aether.SniAttempts(rotationPreset, new(), suggestions: ["only.example"]).SequenceEqual(["only.example", "only.example"]),
             "A single available name still gets two tries");
-        Check(Aether.AutoSniSeconds(300, 0) == 15 && Aether.AutoSniSeconds(300, 1) == 20 && Aether.AutoSniSeconds(10, 0) == 10,
-            "Auto SNI caps the first run at 15s and the second at 20s");
+        Check(Aether.AutoSniSeconds(300) == 30 && Aether.AutoSniSeconds(10) == 10,
+            "Auto SNI caps each run at 30s and respects a shorter setting");
         var firstBatch = Aether.SniAttempts(rotationPreset, manySnis, "last.example", triedSnis, auto: false);
         Check(firstBatch.Single() == "last.example,one.example,two.example,three.example,four.example", "Manual protocol passes one batch in priority order");
         while (triedSnis.Count < pool.Count)
@@ -671,8 +704,8 @@ static class Checks
                 Check(direct[direct.IndexOf("--route-direct") + 1] == Aether.IranDirectRoutes && expert.Count(a => a == "--route-direct") == 0,
                     "Iranian sites direct reaches the core unless an expert routing setting is given");
             }
-            Check(Aether.DefaultTrySecs == 60 && Aether.MigrateTrySecs(30) == 60 && Aether.MigrateTrySecs(45) == 45,
-                "Try time defaults to 60s; a saved old default of 30s moves to 60s, other values stay");
+            Check(Aether.DefaultTrySecs == 30 && Aether.MigrateTrySecs(60, false) == 30 && Aether.MigrateTrySecs(60, true) == 60 && Aether.MigrateTrySecs(45, false) == 45,
+                "Try time defaults to 30s; a saved old default of 60s moves to 30s once, other values stay");
             Check(Aether.SwitchedSni("[2026-12-19T13:30:46Z WARN  aether::modes::masque] [-] the scan reached gateways only with the server name github.com; switching to it") == "github.com"
                 && Aether.SwitchedSni("[-] the scan reached gateways only with the stun opener; switching to it") is null
                 && Aether.SwitchedSni("[+] selected MASQUE gateway 1.2.3.4:443") is null,
