@@ -1,0 +1,23 @@
+[
+  {
+    "id": "irancell",
+    "name": "Irancell",
+    "codes": ["43235"],
+    "routes": ["MASQUE HTTP/2 → Psiphon"],
+    "sni": []
+  },
+  {
+    "id": "mci",
+    "name": "Hamrah-e Aval (MCI)",
+    "codes": ["43211"],
+    "routes": ["MASQUE-in-MASQUE → Psiphon"],
+    "sni": []
+  },
+  {
+    "id": "shatel",
+    "name": "Shatel",
+    "codes": ["43208"],
+    "routes": ["MASQUE-in-MASQUE → Psiphon"],
+    "sni": []
+  }
+]

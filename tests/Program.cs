@@ -391,6 +391,29 @@ static class Checks
             "Names that worked on this network lead the first batch, removed names do not, and the second batch is new");
         Check(Aether.SniAttempts(rotationPreset, new(), "n7.example,n3.example", new(), twenty, auto: false)[0]!.StartsWith("n7.example,n3.example,"),
             "A manual protocol also starts with the names that worked");
+        {
+            Preset Named(string name) => Aether.Presets.Single(p => p.Name == name);
+            Preset h2Psiphon = Named("MASQUE HTTP/2 → Psiphon"), mimPsiphon = Named("MASQUE-in-MASQUE → Psiphon"), h2 = Named("MASQUE HTTP/2");
+            Preset[] all = [h2Psiphon, mimPsiphon, h2];
+            var operators = Operators.Parse(Operators.Bundled);
+            Check(operators.All(o => o.Codes.All(c => c.StartsWith("432")) && o.Routes.All(r => Aether.Presets.Any(p => p.Name == r)))
+                && operators.All(o => o.Sni.All(File.ReadAllLines("sni.txt").Contains)), "The bundled provider list names real protocols and published SNIs");
+            var mci = operators.Single(o => o.Id == "mci");
+            Check(Operators.Plan(null, all, mci).SequenceEqual([mimPsiphon]) && Operators.Plan(null, all, null).Length == 0
+                && Operators.Plan(null, [h2Psiphon], mci).Length == 0, "A new network starts with its provider's enabled routes");
+            Check(Operators.Plan(h2, all, mci).SequenceEqual([mimPsiphon, h2Psiphon, h2])
+                && Operators.Plan(h2Psiphon, all, mci).SequenceEqual([h2Psiphon, mimPsiphon])
+                && Operators.Plan(mimPsiphon, all, mci).SequenceEqual([mimPsiphon]),
+                "The saved route keeps its place, the provider's routes order or follow it, none twice");
+            Check(Operators.Names("own.example", mci with { Sni = ["a.example", "b.example", "c.example"] }) == "own.example,a.example,b.example",
+                "This device's own names come before the provider's");
+            foreach (var bad in new[] { "", "null", "{}", "[null]", "[{\"id\":\"x\"}]", "[{\"id\":\"x\",\"name\":\"X\",\"codes\":[],\"routes\":[],\"sni\":[\"bad_name\"]}]" })
+            {
+                var rejected = false;
+                try { Operators.Parse(bad); } catch (FormatException) { rejected = true; }
+                Check(rejected, "A broken provider list is rejected: " + bad);
+            }
+        }
         var manySnis = new CoreOptions { MasqueSni = "one.example,two.example,three.example,four.example,five.example,six.example,seven.example" };
         var triedSnis = new HashSet<string>();
         var pool = Aether.SniCandidates("last.example", manySnis.MasqueSni).ToHashSet();

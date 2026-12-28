@@ -2,6 +2,7 @@ using System.Net;
 
 namespace AetherGui;
 
+// A small list published on GitHub and cached here; the SNI names unless another url and validate are given.
 internal sealed class SniFeed
 {
     internal const string Url = "https://raw.githubusercontent.com/g62862560-ctrl/AetherGui/main/sni.txt";
@@ -15,7 +16,8 @@ internal sealed class SniFeed
     });
     private static readonly System.Text.UTF8Encoding Utf8 = new(false, true);
     private readonly HttpClient? _http;
-    private readonly string _cachePath;
+    private readonly string _cachePath, _url, _label;
+    private readonly Func<string, string[]> _validate;
     private readonly Action<string> _log;
     private readonly TimeProvider _clock;
     private readonly TimeSpan _timeout;
@@ -25,8 +27,12 @@ internal sealed class SniFeed
     private string[]? _names;
 
     internal SniFeed(Action<string> log, HttpClient? http = null, string? cachePath = null,
-        TimeProvider? clock = null, TimeSpan? timeout = null)
+        TimeProvider? clock = null, TimeSpan? timeout = null,
+        string url = Url, string label = "SNI feed", Func<string, string[]>? validate = null)
     {
+        _url = url;
+        _label = label;
+        _validate = validate ?? Validate;
         _log = log;
         _http = http;
         _cachePath = cachePath ?? CachePath;
@@ -37,10 +43,10 @@ internal sealed class SniFeed
             try
             {
                 if (new FileInfo(_cachePath).Length > MaxBytes) throw new InvalidDataException();
-                _names = Validate(Utf8.GetString(File.ReadAllBytes(_cachePath)));
+                _names = _validate(Utf8.GetString(File.ReadAllBytes(_cachePath)));
                 _lastSuccess = File.GetLastWriteTimeUtc(_cachePath);
             }
-            catch { _log("SNI feed: cached list invalid; using bundled suggestions."); }
+            catch { _log($"{_label}: cached list invalid; using the bundled one."); }
         }
     }
 
@@ -73,7 +79,7 @@ internal sealed class SniFeed
             timeout.CancelAfter(_timeout);
             var ct = timeout.Token;
             var http = _http ?? (connected ? Tunneled : Direct);
-            using var response = await http.GetAsync(Url, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var response = await http.GetAsync(_url, HttpCompletionOption.ResponseHeadersRead, ct);
             if (response.StatusCode != HttpStatusCode.OK) throw new HttpRequestException("Unexpected feed response");
             if (response.Content.Headers.ContentLength is > MaxBytes) throw new InvalidDataException("feed too large");
             await using var stream = await response.Content.ReadAsStreamAsync(ct);
@@ -86,7 +92,7 @@ internal sealed class SniFeed
                 data.Write(buffer, 0, read);
             }
             var bytes = data.ToArray();
-            var names = Validate(Utf8.GetString(bytes));
+            var names = _validate(Utf8.GetString(bytes));
             Directory.CreateDirectory(Path.GetDirectoryName(_cachePath)!);
             temp = $"{_cachePath}.{Guid.NewGuid():N}.tmp";
             await File.WriteAllBytesAsync(temp, bytes, ct);
@@ -95,12 +101,12 @@ internal sealed class SniFeed
             temp = null;
             _names = names;
             _lastSuccess = _clock.GetUtcNow();
-            _log($"SNI feed updated ({names.Length} domains).");
+            _log($"{_label} updated.");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException or InvalidDataException or UnauthorizedAccessException or FormatException or System.Text.DecoderFallbackException)
         {
-            _log($"SNI feed unavailable; keeping {(_names is null ? "bundled" : "cached")} list.");
+            _log($"{_label} unavailable; keeping {(_names is null ? "bundled" : "cached")} list.");
         }
         finally
         {

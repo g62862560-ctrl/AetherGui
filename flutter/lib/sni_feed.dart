@@ -28,14 +28,22 @@ List<String> parseSniFeed(String text) {
   return domains.toList();
 }
 
+// A small list published on GitHub and cached here; the SNI names unless another url and parse are given.
 class SniFeed {
-  SniFeed({required this.directory, DateTime Function()? now})
-    : now = now ?? DateTime.now;
+  SniFeed({
+    required this.directory,
+    DateTime Function()? now,
+    this.url = sniFeedUrl,
+    this.cacheName = fileName,
+    this.parse = parseSniFeed,
+  }) : now = now ?? DateTime.now;
 
   final String directory;
   final DateTime Function() now;
+  final String url, cacheName;
+  final List<String> Function(String text) parse;
   static const fileName = 'sni-feed-cache.json';
-  File get _file => File('$directory/$fileName');
+  File get _file => File('$directory/$cacheName');
 
   (List<String>, DateTime)? _read() {
     try {
@@ -46,7 +54,7 @@ class SniFeed {
       if (domains.any((name) => name.trim().isEmpty || name.contains('\n') || name.contains('\r'))) {
         return null;
       }
-      final parsed = parseSniFeed(domains.join('\n'));
+      final parsed = parse(domains.join('\n'));
       return (parsed, DateTime.parse(data['successAt'] as String));
     } catch (_) {
       return null;
@@ -70,7 +78,7 @@ class SniFeed {
     final http = HttpClient();
     if (proxyPort != null) http.findProxy = (_) => 'PROXY 127.0.0.1:$proxyPort';
     Future<List<String>> download() async {
-      final request = await http.getUrl(Uri.parse(sniFeedUrl));
+      final request = await http.getUrl(Uri.parse(url));
       request.followRedirects = false;
       final response = await request.close();
       if (response.statusCode != HttpStatus.ok) {
@@ -83,7 +91,7 @@ class SniFeed {
         }
         bytes.addAll(part);
       }
-      return parseSniFeed(utf8.decode(bytes));
+      return parse(utf8.decode(bytes));
     }
 
     try {

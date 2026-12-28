@@ -32,6 +32,10 @@ public partial class Form1 : Form
     private List<NetworkRoute> _routes = []; // what worked on each network
     private bool _newNetwork; // gateways and server names that worked on the old network may be blocked on this one
     private readonly SniFeed _sniFeed;
+    private readonly SniFeed _operatorFeed;
+    private string _operatorId = ""; // the internet provider the user picked; Windows cannot tell it
+    private List<Operator> OperatorList => Operators.Parse(_operatorFeed.PublishedNames?[0] ?? Operators.Bundled);
+    private Operator? CurrentOperator => OperatorList.Find(o => o.Id == _operatorId);
     private readonly CancellationTokenSource _feedStop = new();
 
     public Form1()
@@ -42,6 +46,9 @@ public partial class Form1 : Form
         var hadSettings = startupSettings?.GetValue("OrderVersion") is int;
         InitializeComponent();
         _sniFeed = new SniFeed(Log);
+        _operatorFeed = new SniFeed(Log, cachePath: Operators.CachePath, url: Operators.Url, label: "Provider list",
+            validate: text => { Operators.Parse(text); return [text]; });
+        FillOperatorMenu(); // an empty submenu would not open
         chkRealDelayTest.Checked = Aether.RealDelayTest;
         chkRealDelayTest.CheckedChanged += (_, _) => Aether.RealDelayTest = chkRealDelayTest.Checked;
         cboScan.Items.AddRange(["Fast: first server that answers", "Balanced: tries a few, keeps the fastest"]);
@@ -75,6 +82,7 @@ public partial class Form1 : Form
             }
             _connectMs = Aether.ParseConnectMs(key?.GetValue("ConnectMs") as string);
             // Before 1.0.40 one route was saved for all networks.
+            _operatorId = key?.GetValue("Operator") as string ?? "";
             var oldSni = key?.GetValue("LastMasqueSni") as string ?? "";
             _routes = RouteMemory.Parse(key?.GetValue("Routes") as string
                 ?? RouteMemory.Format([new("", key?.GetValue("LastProtocol") as string, oldSni, oldSni)]));
@@ -186,7 +194,8 @@ public partial class Form1 : Form
         };
         Shown += async (_, _) =>
         {
-            _ = ScheduleSniChecksAsync();
+            _ = ScheduleFeedChecksAsync(_sniFeed);
+            _ = ScheduleFeedChecksAsync(_operatorFeed);
             var current = Aether.AppVersion;
             if (ReleaseNotes.ShouldShow(current, lastSeenVersion, hadSettings)) ShowReleaseNotes();
             if (IsDisposed || Disposing) return;
@@ -343,10 +352,9 @@ public partial class Form1 : Form
                 if (_routes.Count > 0 && _routes[0].Network is { Length: > 0 } last && last != network) _newNetwork = true;
                 var route = RouteMemory.Find(_routes, network);
                 var enabled = current < 0 ? Aether.AutoOrder(_connectMs, Aether.SavedOrder) : [Aether.Presets[current]];
-                if (Aether.ResumePreset(route.Protocol, route.Sni, enabled, _coreOptions, _sniFeed.PublishedNames) is not { } saved) return;
-                if (current < 0)
-                    foreach (var p in Aether.PsiphonFirst(saved, enabled)) _firstSteps.Enqueue(ct => Connect(p, true, ct));
-                _firstSteps.Enqueue(ct => ResumeAsync(saved, route.Sni, network, scan, ct));
+                var saved = Aether.ResumePreset(route.Protocol, route.Sni, enabled, _coreOptions, _sniFeed.PublishedNames);
+                foreach (var p in current < 0 ? Operators.Plan(saved, enabled, CurrentOperator) : saved is null ? [] : [saved])
+                    _firstSteps.Enqueue(p == saved ? ct => ResumeAsync(p, route.Sni, network, scan, ct) : ct => Connect(p, true, ct));
             }
             _firstSteps.Clear();
             await _connection.RunAsync(chosen, (p, ct) => Connect(p, false, ct),
@@ -455,16 +463,29 @@ public partial class Form1 : Form
         return now.Length != 0 && now != connectedOn;
     }
 
-    private async Task ScheduleSniChecksAsync()
+    // Filled when opened: the list may have been updated since the start.
+    private void FillOperatorMenu()
     {
-        await _sniFeed.CheckAsync(token: _feedStop.Token);
+        mnuOperator.DropDownItems.Clear();
+        mnuOperator.DropDown.BackColor = AppearanceBackground;
+        foreach (var (id, name) in OperatorList.Select(o => (o.Id, o.Name)).Prepend(("", "Not set")))
+        {
+            var item = new ToolStripMenuItem(name.Replace("&", "&&")) { Checked = id == (CurrentOperator?.Id ?? ""), ForeColor = mnuOperator.ForeColor };
+            item.Click += (_, _) => { _operatorId = id; SaveSetting("Operator", id); };
+            mnuOperator.DropDownItems.Add(item);
+        }
+    }
+
+    private async Task ScheduleFeedChecksAsync(SniFeed feed)
+    {
+        await feed.CheckAsync(token: _feedStop.Token);
         while (!_feedStop.IsCancellationRequested)
         {
-            var delay = _sniFeed.NextCheck;
+            var delay = feed.NextCheck;
             if (delay == TimeSpan.Zero) delay = TimeSpan.FromHours(6);
             try { await Task.Delay(delay, _feedStop.Token); }
             catch (OperationCanceledException) { return; }
-            await _sniFeed.CheckAsync(_connected, _feedStop.Token);
+            await feed.CheckAsync(_connected, _feedStop.Token);
         }
     }
 
@@ -510,7 +531,7 @@ public partial class Form1 : Form
 
     private async Task ConnectAndMonitorAsync(Preset p, string scan, int startupSeconds, HashSet<string> tried, bool auto, bool once, CancellationToken ct)
     {
-        var runs = Aether.SniAttempts(p, _coreOptions, RouteMemory.Find(_routes, Aether.NetworkSignature()).Names, tried, _sniFeed.PublishedNames, auto);
+        var runs = Aether.SniAttempts(p, _coreOptions, Operators.Names(RouteMemory.Find(_routes, Aether.NetworkSignature()).Names, CurrentOperator), tried, _sniFeed.PublishedNames, auto);
         var autoSni = auto && runs[0] is not null;
         if (once) runs = [runs[0]];
         await WaitForNetworkAsync(ct);
@@ -529,7 +550,7 @@ public partial class Form1 : Form
             var seconds = autoSni || once ? Aether.AutoSniSeconds(startupSeconds) : startupSeconds;
             if (sni is not null) Log($"{p.Name}: SNI {sni} ({i + 1}/{runs.Count}, {seconds}s).", Palette.Connecting);
             var result = await ConnectAttemptAsync(p, scan, seconds, ct, sni, autoSni || once,
-                once ? "Psiphon first" : autoSni ? $"SNI {i + 1}/{runs.Count}" : null);
+                once ? "First choice" : autoSni ? $"SNI {i + 1}/{runs.Count}" : null);
             ct.ThrowIfCancellationRequested();
             if (result == AttemptResult.Offline) continue;
             if (result != AttemptResult.Failed || sni is null) return;
@@ -649,6 +670,7 @@ public partial class Form1 : Form
         _connected = true;
         _firstSteps.Clear();
         _ = _sniFeed.CheckAsync(connected: true, token: _feedStop.Token);
+        _ = _operatorFeed.CheckAsync(connected: true, token: _feedStop.Token);
         _ = CheckUpdatesQuietlyAsync(0); // GitHub may be reachable only through the tunnel
         if (workingSni is not null) Log($"{p.Name}: server name {workingSni} connected.", Palette.Connected);
         var network = Aether.NetworkSignature();

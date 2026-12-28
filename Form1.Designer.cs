@@ -79,6 +79,7 @@ partial class Form1
     private TableLayoutPanel shell = null!, controlLayout = null!, logPanel = null!;
     private Panel connectionCard = null!;
     private MenuStrip menu = null!;
+    private ToolStripMenuItem mnuOperator = null!;
     private StatusStrip statusBar = null!;
 
     // Normal themed Windows button; the primary one is bold.
@@ -226,9 +227,11 @@ partial class Form1
         btnClearCache = new ToolStripMenuItem("&Clear cache") { AccessibleDescription = "Forget saved gateways and the Tor/Psiphon caches" };
         btnResetIdentity = new ToolStripMenuItem("Reset WARP &identity...") { AccessibleDescription = "Delete the WARP accounts; a new one is registered on the next connect" };
 
+        mnuOperator = new ToolStripMenuItem("Internet pro&vider") { AccessibleDescription = "Auto starts with the protocols that usually work on this provider" };
+        mnuOperator.DropDownOpening += (_, _) => FillOperatorMenu();
         menu = new MenuStrip { RenderMode = ToolStripRenderMode.System, BackColor = Palette.Background, Dock = DockStyle.Top, ShowItemToolTips = true };
         menu.Items.AddRange([
-            new ToolStripMenuItem("&Options", null, chkStartup, chkPsiphon, chkShareLan),
+            new ToolStripMenuItem("&Options", null, mnuOperator, chkStartup, chkPsiphon, chkShareLan),
             new ToolStripMenuItem("&Tools", null, btnReset, new ToolStripSeparator(), btnCoreSettings, btnCoreInput, btnInfo, new ToolStripSeparator(), btnClearCache, btnResetIdentity),
             new ToolStripMenuItem("&Help", null, btnUpdates), btnUpdateNotice]);
 

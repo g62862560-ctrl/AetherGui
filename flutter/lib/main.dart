@@ -16,6 +16,7 @@ import 'core_options.dart';
 import 'core_settings_page.dart';
 import 'diagnostics.dart';
 import 'exit_info.dart';
+import 'operators.dart';
 import 'palette.dart';
 import 'psiphon_countries.dart';
 import 'release_notes.dart';
@@ -157,6 +158,15 @@ class _HomePageState extends State<HomePage> {
   CoreOptions _coreOptions = const CoreOptions();
   late final SniFeed _sniFeed = SniFeed(directory: Aether.dir);
   List<String>? _sniSuggestions;
+  late final SniFeed _operatorFeed = SniFeed(
+    directory: Aether.dir,
+    url: Operators.url,
+    cacheName: 'operators-cache.json',
+    parse: Operators.feedLine,
+  );
+  var _operators = <Operator>[];
+  String _operatorId = ''; // the internet provider picked for Wi-Fi
+  late final Future<void> _operatorsLoaded = _loadOperators();
   Future<void>? _sniRefresh;
   Timer? _sniTimer, _updateTimer;
   (String, String)? _update; // a newer release as (tag, page)
@@ -296,6 +306,12 @@ class _HomePageState extends State<HomePage> {
       _menuOrder = s.contains('OrderVersion=6')
           ? Aether.parseOrder(RegExp(r'MenuOrder=(.*)').firstMatch(s)?.group(1))
           : [];
+      _operatorId =
+          RegExp(
+            r'^Operator=(.+)$',
+            multiLine: true,
+          ).firstMatch(s)?.group(1) ??
+          '';
       final routes = RegExp(
         r'^Routes=(.+)$',
         multiLine: true,
@@ -352,6 +368,7 @@ class _HomePageState extends State<HomePage> {
     });
     _saveSettings(); // persist the one-time Auto-order migration and defaults
     _sniSuggestions = _sniFeed.readCache();
+    unawaited(_operatorsLoaded);
     unawaited(_refreshSniFeed());
     _checkStartupUpdates(hadSettings);
     _launchAction(); // the app may have been opened by the tile, a shortcut or the widget
@@ -370,6 +387,23 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  Future<void> _loadOperators() async {
+    try {
+      final text =
+          _operatorFeed.readCache()?.first ??
+          await rootBundle.loadString(Operators.asset);
+      if (mounted) setState(() => _operators = Operators.parse(text));
+    } catch (e) {
+      _log('Provider list unavailable: $e');
+    }
+  }
+
+  // Both lists share one schedule: the one due first decides.
+  Duration get _nextFeedCheck {
+    final sni = _sniFeed.nextCheck, operators = _operatorFeed.nextCheck;
+    return sni < operators ? sni : operators;
+  }
+
   Future<void> _refreshSniFeed({bool connected = false}) async {
     if (_sniRefresh != null) {
       if (!connected) return;
@@ -381,21 +415,32 @@ class _HomePageState extends State<HomePage> {
         return;
       }
     }
-    final delay = _sniFeed.nextCheck;
+    final delay = _nextFeedCheck;
     if (delay > Duration.zero) {
       _scheduleSniCheck(delay);
       return;
     }
     final refresh = () async {
-      final suggestions = await _sniFeed.refresh(
-        proxyPort: connected ? Aether.httpPort : null,
-      );
+      final proxyPort = connected ? Aether.httpPort : null;
+      final sniDue = _sniFeed.shouldCheck, listDue = _operatorFeed.shouldCheck;
+      final (suggestions, operators) = await (
+        sniDue ? _sniFeed.refresh(proxyPort: proxyPort) : Future.value(null),
+        listDue
+            ? _operatorFeed.refresh(proxyPort: proxyPort)
+            : Future.value(null),
+      ).wait;
       if (!mounted) return;
-      if (suggestions == null) {
-        _log('SNI feed unavailable; keeping the last good list.');
-      } else {
+      if (suggestions != null) {
         setState(() => _sniSuggestions = suggestions);
         _log('SNI feed updated (${suggestions.length} names).');
+      } else if (sniDue) {
+        _log('SNI feed unavailable; keeping the last good list.');
+      }
+      if (operators != null) {
+        setState(() => _operators = Operators.parse(operators.first));
+        _log('Provider list updated.');
+      } else if (listDue) {
+        _log('Provider list unavailable; keeping the last good list.');
       }
     }();
     _sniRefresh = refresh;
@@ -404,7 +449,7 @@ class _HomePageState extends State<HomePage> {
     } finally {
       if (identical(_sniRefresh, refresh)) _sniRefresh = null;
       if (mounted) {
-        final delay = _sniFeed.nextCheck;
+        final delay = _nextFeedCheck;
         _scheduleSniCheck(delay == Duration.zero ? SniFeed.interval : delay);
       }
     }
@@ -736,6 +781,7 @@ class _HomePageState extends State<HomePage> {
     'AutoOrder=${_order.join(',')}\n'
     'MenuOrder=${_menuOrder.join(',')}\n'
     'Stats=${Aether.formatStats(_stats)}\n'
+    'Operator=$_operatorId\n'
     'Routes=${RouteMemory.format(_routes)}\n'
     'OrderVersion=6\n'
     'TrySeconds=$_trySeconds\nTryVersion=2\n'
@@ -802,8 +848,9 @@ class _HomePageState extends State<HomePage> {
     var chosen = _preset;
     Preset? saved;
     var savedSni = '';
-    // One short try each before a saved route that does not use Psiphon.
+    // Tried once each before the ordinary rotation; the saved route is one of them.
     final leads = <Preset>[];
+    Operator? operator;
     _network = null;
     try {
       if (!File(Aether.exe).existsSync())
@@ -812,6 +859,7 @@ class _HomePageState extends State<HomePage> {
         );
       // Started now, while the app is in front: Android refuses to start services from the background.
       if (!_vpn) await Aether.keepAlive();
+      await _operatorsLoaded;
       while (true) {
         // Offline: wait instead of spending protocols on a network that is not there.
         if (!await Aether.networkAvailable()) {
@@ -837,6 +885,7 @@ class _HomePageState extends State<HomePage> {
           final enabled = chosen < 0
               ? Aether.autoOrder(_connectMs, _order)
               : [Aether.presets[chosen]];
+          operator = Operators.find(_operators, network, _operatorId);
           savedSni = route.sni;
           saved = Aether.resumePreset(
             route.protocol,
@@ -845,29 +894,33 @@ class _HomePageState extends State<HomePage> {
             _coreOptions,
             _sniSuggestions,
           );
-          if (saved != null && chosen < 0) {
-            leads.addAll(Aether.psiphonFirst(saved, enabled));
-          }
+          leads.addAll(
+            chosen < 0
+                ? Operators.plan(saved, enabled, operator)
+                : [?saved],
+          );
         }
-        if (saved == null && untried.isEmpty) {
+        if (leads.isEmpty && untried.isEmpty) {
           untried.addAll(
             chosen < 0
                 ? Aether.autoOrder(_connectMs, _order)
                 : [Aether.presets[chosen]],
           );
         }
-        final leading = leads.isNotEmpty;
-        final resuming = !leading && saved != null;
-        final p = leading ? leads.removeAt(0) : saved ?? untried.removeAt(0);
-        if (!leading)
-          saved = null; // never consume a slot in the ordinary rotation
+        final first = leads.isNotEmpty;
+        final p = first ? leads.removeAt(0) : untried.removeAt(0);
+        final resuming = first && p == saved;
+        final leading = first && !resuming;
         final tried = triedSnis[p] ??= <String>{};
         final runs = resuming
             ? [savedSni.isEmpty ? null : savedSni]
             : Aether.sniAttempts(
                 p,
                 _coreOptions,
-                RouteMemory.find(_routes, network).names,
+                Operators.names(
+                  RouteMemory.find(_routes, network).names,
+                  operator,
+                ),
                 tried,
                 _sniSuggestions,
                 chosen < 0,
@@ -911,7 +964,7 @@ class _HomePageState extends State<HomePage> {
               attemptLabel: resuming
                   ? 'Saved route'
                   : leading
-                  ? 'Psiphon first'
+                  ? 'First choice'
                   : autoSni
                   ? 'SNI ${i + 1}/${runs.length}'
                   : null,
@@ -968,7 +1021,6 @@ class _HomePageState extends State<HomePage> {
           } finally {
             if (_attemptConnected) {
               leads.clear();
-              saved = null;
             }
             attempt.cancel();
             _attempt = null;
@@ -3063,6 +3115,32 @@ class _HomePageState extends State<HomePage> {
         ),
       ],
       if (section == _Setting.connection) ...[
+        const SizedBox(height: 8),
+        DropdownButtonFormField<String>(
+          key: const Key('operatorField'),
+          initialValue: _operators.any((o) => o.id == _operatorId)
+              ? _operatorId
+              : '',
+          isExpanded: true,
+          decoration: const InputDecoration(
+            labelText: 'Internet provider on Wi-Fi',
+            helperText:
+                'Auto starts with what usually works there. On mobile data the SIM decides.',
+            helperMaxLines: 3,
+            border: OutlineInputBorder(),
+          ),
+          items: [
+            const DropdownMenuItem(value: '', child: Text('Not set')),
+            for (final o in _operators)
+              DropdownMenuItem(value: o.id, child: Text(o.name)),
+          ],
+          onChanged: busy
+              ? null
+              : (value) {
+                  setState(() => _operatorId = value ?? '');
+                  _saveSettings();
+                },
+        ),
         ListTile(
           leading: const Icon(Icons.low_priority_rounded),
           title: const Text('Auto order'),

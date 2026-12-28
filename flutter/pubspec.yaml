@@ -18,3 +18,4 @@ flutter:
     - assets/psiphon.png
     - assets/github.png
     - assets/release_notes.txt
+    - assets/operators.json
