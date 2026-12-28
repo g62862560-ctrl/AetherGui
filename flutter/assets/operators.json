@@ -4,7 +4,7 @@
     "name": "Irancell",
     "codes": ["43235"],
     "routes": ["MASQUE HTTP/2 → Psiphon"],
-    "sni": []
+    "sni": ["chat.openai.com", "chatgpt.com", "npmjs.com", "tcr9i.chat.openai.com"]
   },
   {
     "id": "mci",
