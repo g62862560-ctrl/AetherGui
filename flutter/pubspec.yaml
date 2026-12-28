@@ -1,7 +1,7 @@
 name: aether_gui
 description: "Flutter port of Aether GUI (Android)."
 publish_to: 'none'
-version: 1.0.39+2042
+version: 1.0.40+2043
 environment:
   sdk: ^3.12.2
 
