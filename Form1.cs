@@ -468,7 +468,7 @@ public partial class Form1 : Form
     {
         mnuOperator.DropDownItems.Clear();
         mnuOperator.DropDown.BackColor = AppearanceBackground;
-        foreach (var (id, name) in OperatorList.Select(o => (o.Id, o.Name)).Prepend(("", "Not set")))
+        foreach (var (id, name) in OperatorList.Select(o => (o.Id, o.Name)).Prepend(("", "Auto (learns after first connect)")))
         {
             var item = new ToolStripMenuItem(name.Replace("&", "&&")) { Checked = id == (CurrentOperator?.Id ?? ""), ForeColor = mnuOperator.ForeColor };
             item.Click += (_, _) => { _operatorId = id; SaveSetting("Operator", id); };

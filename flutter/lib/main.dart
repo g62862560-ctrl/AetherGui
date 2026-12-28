@@ -3122,15 +3122,19 @@ class _HomePageState extends State<HomePage> {
               ? _operatorId
               : '',
           isExpanded: true,
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
             labelText: 'Internet provider on Wi-Fi',
-            helperText:
-                'Auto starts with what usually works there. On mobile data the SIM decides.',
+            helperText: busy
+                ? 'Disconnect to change.'
+                : 'Optional: makes the first connect on a new Wi-Fi faster. On mobile data the SIM decides.',
             helperMaxLines: 3,
-            border: OutlineInputBorder(),
+            border: const OutlineInputBorder(),
           ),
           items: [
-            const DropdownMenuItem(value: '', child: Text('Not set')),
+            const DropdownMenuItem(
+              value: '',
+              child: Text('Auto (learns after first connect)'),
+            ),
             for (final o in _operators)
               DropdownMenuItem(value: o.id, child: Text(o.name)),
           ],

@@ -447,6 +447,7 @@ void main() {
         scrollable: find.byType(Scrollable).first,
       );
       expect(find.text('Auto order'), findsOneWidget);
+      expect(find.text('Auto (learns after first connect)'), findsOneWidget);
       // Reset lives beside Auto order now that Home has one button.
       expect(find.byKey(const Key('resetOrderConnect')), findsOneWidget);
       await tester.tap(find.byKey(const Key('openActivity')));

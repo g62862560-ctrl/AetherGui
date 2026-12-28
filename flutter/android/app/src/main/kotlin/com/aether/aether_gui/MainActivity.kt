@@ -37,13 +37,20 @@ class MainActivity : FlutterActivity() {
     // The real Wi-Fi or mobile network. Android reports our own VPN as this app's default network even though
     // the app is excluded from it, so counting VPNs here would restart the session each time the TUN opens.
     private var lastNetwork: Network? = null
+    // Which network that was; kept while offline, so a switch with a gap in between is still noticed.
+    private var lastNetworkId: String? = null
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val capabilities = getSystemService(ConnectivityManager::class.java).getNetworkCapabilities(network)
             if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
             val previous = lastNetwork
             lastNetwork = network
-            if (previous != null && previous != network) runOnUiThread { channel?.invokeMethod("networkChanged", null) }
+            val previousId = lastNetworkId
+            val id = networkId()
+            lastNetworkId = id
+            // Back after an outage: the same network is left to the core, which reconnects on its own.
+            val changed = if (previous != null) previous != network else previousId != null && (id.isEmpty() || id != previousId)
+            if (changed) runOnUiThread { channel?.invokeMethod("networkChanged", null) }
         }
 
         override fun onLost(network: Network) {
@@ -197,6 +204,7 @@ class MainActivity : FlutterActivity() {
             runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback) }
             networkWatched = false
             lastNetwork = null
+            lastNetworkId = null
         }
         if (receiverRegistered) {
             unregisterReceiver(vpnReceiver)
